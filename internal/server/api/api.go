@@ -29,41 +29,50 @@ type ticketStore struct {
 }
 
 type ticketEntry struct {
-	shareToken string
-	expiresAt  time.Time
+	shareToken     string
+	verifiedDomain string
+	expiresAt      time.Time
 }
 
 func newTicketStore() *ticketStore {
 	return &ticketStore{tickets: make(map[string]ticketEntry)}
 }
 
-func (ts *ticketStore) issue(shareToken string) (string, int64, error) {
+func (ts *ticketStore) issue(shareToken, verifiedDomain string) (string, int64, error) {
 	tok, err := crypto.RandomToken(32)
 	if err != nil {
 		return "", 0, err
 	}
 	exp := time.Now().Add(protocol.DefaultAccessTicketTTLSec * time.Second)
 	ts.mu.Lock()
-	ts.tickets[tok] = ticketEntry{shareToken: shareToken, expiresAt: exp}
+	ts.tickets[tok] = ticketEntry{shareToken: shareToken, verifiedDomain: verifiedDomain, expiresAt: exp}
 	ts.mu.Unlock()
 	return tok, exp.UnixMilli(), nil
 }
 
-func (ts *ticketStore) valid(ticket, shareToken string) bool {
+func (ts *ticketStore) lookup(ticket, shareToken string) (string, bool) {
 	if ticket == "" {
-		return false
+		return "", false
 	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	e, ok := ts.tickets[ticket]
 	if !ok {
-		return false
+		return "", false
 	}
 	if time.Now().After(e.expiresAt) {
 		delete(ts.tickets, ticket)
-		return false
+		return "", false
 	}
-	return e.shareToken == shareToken
+	if e.shareToken != shareToken {
+		return "", false
+	}
+	return e.verifiedDomain, true
+}
+
+func (ts *ticketStore) valid(ticket, shareToken string) bool {
+	_, ok := ts.lookup(ticket, shareToken)
+	return ok
 }
 
 func (ts *ticketStore) revokeByShareToken(shareToken string) {
@@ -264,27 +273,29 @@ func (sr *ServerRouter) handlePublicShareMeta(w http.ResponseWriter, r *http.Req
 	}
 
 	caps := sr.cfg.BuildCapabilities(sr.version, r)
-	unlocked := !sr.requiresAuth(rec) || sr.tickets.valid(sr.extractTicket(r), token)
+	verifiedDomain, ticketOK := sr.tickets.lookup(sr.extractTicket(r), token)
+	unlocked := !sr.requiresAuth(rec) || ticketOK
 
 	resp := protocol.PublicShareResp{
-		ShareToken:            rec.ShareToken,
-		PublisherOnline:       sr.hub.IsNodeOnline(rec.NodeID),
-		Kind:                  rec.Kind,
-		TotalSize:             rec.TotalSize,
-		FileCount:             rec.FileCount,
-		E2EEEnabled:           rec.E2EEEnabled,
-		TextCached:            rec.TextCached,
-		PasscodeRequired:      rec.PasscodeHash != "",
-		DomainAuthRequired:    rec.RequireDomainAuth,
-		Unlocked:              unlocked,
-		MaxDownloads:          rec.MaxDownloads,
-		DownloadCount:         rec.DownloadCount,
-		CreatedAt:             rec.CreatedAt,
-		ExpiresAt:             rec.ExpiresAt,
-		RelayEnabled:          caps.RelayEnabled,
-		RelayMaxFileBytes:     caps.RelayMaxFileBytes,
-		CanonicalServerOrigin: sr.cfg.CanonicalOrigin(r),
-		ICEServers:            caps.ICEServers,
+		ShareToken:               rec.ShareToken,
+		PublisherOnline:          sr.hub.IsNodeOnline(rec.NodeID),
+		Kind:                     rec.Kind,
+		TotalSize:                rec.TotalSize,
+		FileCount:                rec.FileCount,
+		E2EEEnabled:              rec.E2EEEnabled,
+		DomainKeyUnlockAvailable: rec.E2EEEnabled && len(rec.DomainWrappedKeys) > 0,
+		TextCached:               rec.TextCached,
+		PasscodeRequired:         rec.PasscodeHash != "",
+		DomainAuthRequired:       rec.RequireDomainAuth,
+		Unlocked:                 unlocked,
+		MaxDownloads:             rec.MaxDownloads,
+		DownloadCount:            rec.DownloadCount,
+		CreatedAt:                rec.CreatedAt,
+		ExpiresAt:                rec.ExpiresAt,
+		RelayEnabled:             caps.RelayEnabled,
+		RelayMaxFileBytes:        caps.RelayMaxFileBytes,
+		CanonicalServerOrigin:    sr.cfg.CanonicalOrigin(r),
+		ICEServers:               caps.ICEServers,
 	}
 	// 仅在解锁后才暴露分享 ID、发布者信息、标题与清单（未鉴权绝不泄露私有域名列表）
 	if unlocked {
@@ -297,6 +308,12 @@ func (sr *ServerRouter) handlePublicShareMeta(w http.ResponseWriter, r *http.Req
 			var wrap protocol.EncryptedManifestWrapper
 			if err := json.Unmarshal([]byte(rec.ManifestJSON), &wrap); err == nil {
 				resp.EncryptedManifest = wrap.Enc
+			}
+			if verifiedDomain != "" && rec.DomainWrappedKeys != nil {
+				if wk := rec.DomainWrappedKeys[verifiedDomain]; wk != "" {
+					resp.WrappedKey = wk
+					resp.WrappedDomain = verifiedDomain
+				}
 			}
 		} else {
 			var m protocol.Manifest
@@ -340,13 +357,16 @@ func (sr *ServerRouter) handlePublicShareVerify(w http.ResponseWriter, r *http.R
 			return
 		}
 	}
-	if rec.RequireDomainAuth {
+	verifiedDomain := ""
+	wrappedKey := ""
+	needDomainVerify := rec.RequireDomainAuth || (rec.E2EEEnabled && len(rec.DomainWrappedKeys) > 0 && req.DomainName != "")
+	if needDomainVerify {
 		if req.DomainName == "" || req.DomainAuthKey == "" {
 			writeErr(w, protocol.NewError(protocol.ErrDomainAuthRequired))
 			return
 		}
 		allowed := false
-		if rec.AuthDomainName != "" {
+		if rec.RequireDomainAuth && rec.AuthDomainName != "" {
 			allowed = req.DomainName == rec.AuthDomainName
 		} else {
 			for _, dn := range rec.Domains {
@@ -375,9 +395,13 @@ func (sr *ServerRouter) handlePublicShareVerify(w http.ResponseWriter, r *http.R
 			writeErr(w, protocol.NewError(protocol.ErrDomainInvalidPassword))
 			return
 		}
+		verifiedDomain = req.DomainName
+		if rec.E2EEEnabled && rec.DomainWrappedKeys != nil {
+			wrappedKey = rec.DomainWrappedKeys[verifiedDomain]
+		}
 	}
 
-	ticket, expMs, err := sr.tickets.issue(token)
+	ticket, expMs, err := sr.tickets.issue(token, verifiedDomain)
 	if err != nil {
 		writeErr(w, protocol.NewError(protocol.ErrBadRequest))
 		return
@@ -392,11 +416,17 @@ func (sr *ServerRouter) handlePublicShareVerify(w http.ResponseWriter, r *http.R
 		Secure:   secure,
 		MaxAge:   protocol.DefaultAccessTicketTTLSec,
 	})
-	writeJSON(w, http.StatusOK, protocol.PublicVerifyResp{
+	resp := protocol.PublicVerifyResp{
 		AccessTicket: ticket,
 		ExpiresAt:    expMs,
 		Scope:        []string{"meta", "text", "signal", "download", "relay"},
-	})
+	}
+	if wrappedKey != "" {
+		resp.ShareID = rec.ShareID
+		resp.WrappedKey = wrappedKey
+		resp.WrappedDomain = verifiedDomain
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (sr *ServerRouter) handlePublicShareText(w http.ResponseWriter, r *http.Request) {

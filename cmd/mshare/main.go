@@ -203,9 +203,15 @@ func newDomainCmd() *cobra.Command {
 			}
 			defer eng.Close()
 			pwd := ""
-			if pwdStdin && !noPwd {
-				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-				pwd = strings.TrimRight(line, "\r\n")
+			if !noPwd {
+				if pwdStdin {
+					line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+					pwd = strings.TrimRight(line, "\r\n")
+				} else if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+					fmt.Fprint(os.Stderr, "请输入域密码（留空表示无密码域）: ")
+					line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+					pwd = strings.TrimRight(line, "\r\n")
+				}
 			}
 			resp, err := eng.JoinDomain(context.Background(), serverRef, args[0], pwd)
 			if err != nil {
@@ -223,6 +229,7 @@ func newDomainCmd() *cobra.Command {
 	join.Flags().BoolVar(&noPwd, "no-password", false, "显式以无密码方式加入")
 
 	var asJSON bool
+	var lsServerRef string
 	ls := &cobra.Command{
 		Use:   "ls",
 		Short: "列出已加入域",
@@ -232,7 +239,20 @@ func newDomainCmd() *cobra.Command {
 				printErrAndExit(err)
 			}
 			defer eng.Close()
-			list, err := eng.DB().ListJoinedDomains(context.Background(), "")
+			filterServerID := ""
+			if lsServerRef != "" {
+				srvs, _ := eng.DB().ListServers(context.Background())
+				for _, s := range srvs {
+					if s.ServerID == lsServerRef || s.Name == lsServerRef || s.BaseURL == strings.TrimRight(lsServerRef, "/") {
+						filterServerID = s.ServerID
+						break
+					}
+				}
+				if filterServerID == "" {
+					filterServerID = lsServerRef
+				}
+			}
+			list, err := eng.DB().ListJoinedDomains(context.Background(), filterServerID)
 			if err != nil {
 				printErrAndExit(err)
 			}
@@ -249,6 +269,7 @@ func newDomainCmd() *cobra.Command {
 			}
 		},
 	}
+	ls.Flags().StringVar(&lsServerRef, "server", "", "按服务端别名或 ID 过滤")
 	ls.Flags().BoolVar(&asJSON, "json", false, "以 JSON 格式输出")
 
 	leave := &cobra.Command{
@@ -288,6 +309,11 @@ func newShareCmd() *cobra.Command {
 			}
 			defer eng.Close()
 
+			if passcode == "ask" {
+				fmt.Fprint(os.Stderr, "请输入提取码: ")
+				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+				passcode = strings.TrimSpace(line)
+			}
 			kind := protocol.KindFile
 			opts := core.PublishOptions{
 				Title:                title,
@@ -405,6 +431,7 @@ func newListCmd() *cobra.Command {
 				printErrAndExit(err)
 			}
 			defer eng.Close()
+			eng.RefreshShareSources(context.Background())
 			list, err := eng.DB().ListLocalShares(context.Background(), statusFilter)
 			if err != nil {
 				printErrAndExit(err)
@@ -479,11 +506,11 @@ func newGetCmd() *cobra.Command {
 	var fileIdx uint32
 	var zipMode bool
 	cmd := &cobra.Command{
-		Use:   "get <url>",
-		Short: "下载或获取分享内容（支持 https:// 与 multishare://）",
+		Use:   "get <url|share-id>",
+		Short: "下载或获取分享内容（支持 https://、multishare:// 或域内 share_id）",
 		Args:  cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
-			eng, err := openEngine(false)
+			eng, err := openEngine(true)
 			if err != nil {
 				printErrAndExit(err)
 			}
@@ -526,6 +553,9 @@ func newLanCmd() *cobra.Command {
 				printErrAndExit(err)
 			}
 			defer eng.Close()
+			if nick != "" {
+				_ = eng.SetNickname(context.Background(), nick)
+			}
 			pin := ""
 			if usePin {
 				b, _ := crypto.RandomBytes(3)

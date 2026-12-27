@@ -41,3 +41,12 @@ flutter run -d windows   # 或 macos / linux
 ### 移动端构建前置
 
 Android 需先生成 `gui/android/app/libs/msharecore.aar`，iOS 需先生成 `gui/ios/Frameworks/MshareCore.xcframework`（均已加入 `.gitignore`，不会提交至仓库）。详细步骤见 [../mobile/README.md](../mobile/README.md)。
+
+## 静态链接策略
+
+| 平台 / 产物 | 当前策略 | 说明 |
+| :--- | :--- | :--- |
+| Go（`mshare-server` / `mshare` / `mshare-core`） | `CGO_ENABLED=0` 全静态链接 | Linux/Windows/macOS 均无 glibc、libstdc++ 或 VC++ 运行时依赖（Linux 为静态 ELF） |
+| Windows GUI（`multi_share_gui.exe` 与 C++ 插件） | MSVC `/MT`（Debug 为 `/MTd`） | 在 `windows/CMakeLists.txt` 的 `project()` 前设置 `CMAKE_POLICY_DEFAULT_CMP0091=NEW` 与 `CMAKE_MSVC_RUNTIME_LIBRARY`；无 `VCRUNTIME140.dll` / `MSVCP140.dll` 依赖（`flutter_windows.dll` 为引擎自带预编译 DLL，亦不依赖外部 VC++ 运行库） |
+| Linux GUI（`multi_share_gui` 与 C++ 插件） | `-static-libgcc -static-libstdc++` | 已静态链接 libgcc/libstdc++ 并隐藏符号；`libflutter_linux_gtk.so`、`libapp.so` 与 GTK3/GLib/EGL 等图形栈必须动态链接，无法对 GUI 启用全量 `-static` |
+| Android（`cnativeapi` / `msharecore.aar`） | `c++_static` | `cnativeapi` 已静态链接 NDK `libc++`，无 `libc++_shared.so` 依赖 |

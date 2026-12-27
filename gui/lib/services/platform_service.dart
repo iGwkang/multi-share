@@ -22,6 +22,7 @@ class PlatformService with WindowListener, TrayListener {
   VoidCallback? onOpenLinkDialog;
   Future<void> Function()? onQuitApp;
   void Function(Uri uri)? onDeepLink;
+  void Function(Map<String, dynamic> shared)? onSharedIntent;
 
   bool get isDesktop =>
       !kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
@@ -29,6 +30,14 @@ class PlatformService with WindowListener, TrayListener {
   bool get isIOS => !kIsWeb && Platform.isIOS;
 
   Future<void> init() async {
+    if (isAndroid || isIOS) {
+      _nativeChannel.setMethodCallHandler((call) async {
+        if (call.method == 'onSharedIntent' && call.arguments is Map) {
+          final raw = Map<String, dynamic>.from(call.arguments as Map);
+          onSharedIntent?.call(raw);
+        }
+      });
+    }
     if (isDesktop) {
       try {
         await windowManager.ensureInitialized();
@@ -54,6 +63,14 @@ class PlatformService with WindowListener, TrayListener {
   }
 
   Future<void> _setupTrayMenu() async {
+    try {
+      await trayManager.setIcon(
+        Platform.isWindows ? 'assets/tray_icon.ico' : 'assets/tray_icon.png',
+      );
+      if (Platform.isWindows || Platform.isMacOS) {
+        await trayManager.setToolTip('multi-share');
+      }
+    } catch (_) {}
     final menu = Menu(
       items: [
         MenuItem(key: 'show', label: '显示主窗口'),
@@ -145,6 +162,66 @@ class PlatformService with WindowListener, TrayListener {
       '/f',
     ]);
     return r1.exitCode == 0 && r2.exitCode == 0 && r3.exitCode == 0;
+  }
+
+  /// Linux 运行时写入 .desktop 并调用 xdg-mime 注册 multishare:// 深链协议。
+  Future<bool> registerLinuxProtocol() async {
+    if (!Platform.isLinux) return false;
+    final home = Platform.environment['HOME'];
+    if (home == null || home.isEmpty) return false;
+    try {
+      final appsDir = Directory('$home/.local/share/applications');
+      if (!await appsDir.exists()) {
+        await appsDir.create(recursive: true);
+      }
+      final desktopFile = File('${appsDir.path}/multi-share.desktop');
+      final exe = Platform.resolvedExecutable;
+      await desktopFile.writeAsString(
+        '[Desktop Entry]\n'
+        'Name=multi-share\n'
+        'Comment=跨平台文件与文本分享客户端\n'
+        'Exec="$exe" %u\n'
+        'Terminal=false\n'
+        'Type=Application\n'
+        'Categories=Network;FileTransfer;Utility;\n'
+        'MimeType=x-scheme-handler/multishare;\n',
+      );
+      final r = await Process.run(
+        'xdg-mime',
+        ['default', 'multi-share.desktop', 'x-scheme-handler/multishare'],
+      );
+      return r.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// iOS 保存安全作用域文件书签（Security-Scoped Bookmark）。
+  Future<String?> saveIOSSecurityBookmark(String path) async {
+    if (!isIOS) return null;
+    try {
+      return await _nativeChannel.invokeMethod<String>('saveSecurityBookmark', {'path': path});
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// iOS 解析并激活安全作用域文件书签，返回 resolved path 与是否失效。
+  Future<({String path, bool stale})?> resolveIOSSecurityBookmark(String bookmark) async {
+    if (!isIOS) return null;
+    try {
+      final raw = await _nativeChannel.invokeMapMethod<String, dynamic>(
+        'resolveSecurityBookmark',
+        {'bookmark': bookmark},
+      );
+      if (raw == null) return null;
+      return (
+        path: (raw['path'] ?? '') as String,
+        stale: (raw['stale'] ?? true) as bool,
+      );
+    } catch (_) {
+      return (path: '', stale: true);
+    }
   }
 
   /// Android 前台保活通知服务开关。

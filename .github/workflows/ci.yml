@@ -15,7 +15,7 @@ concurrency:
 jobs:
   go-test:
     name: Go 静态检查、全量测试与无 CGO 构建
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -36,7 +36,7 @@ jobs:
 
   web-crypto-test:
     name: 浏览器 JS/WASM 密码学向量互通测试
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -46,7 +46,7 @@ jobs:
 
   flutter-test:
     name: Flutter 静态分析与跨端测试
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     defaults:
       run:
         working-directory: gui
@@ -65,7 +65,7 @@ jobs:
 
   docker-validate:
     name: Docker 镜像构建校验
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4

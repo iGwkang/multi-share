@@ -2,23 +2,24 @@
   const root = document.getElementById('root');
   const badge = document.getElementById('status-badge');
   const MC = globalThis.MShareCrypto;
+  const MF = globalThis.MShareFrames;
 
-  const FRAME_MAGIC_0 = 0x4d;
-  const FRAME_MAGIC_1 = 0x53;
-  const FRAME_VERSION = 0x01;
-  const FRAME_HEADER_LEN = 28;
-  const MSG_META_REQ = 0x01;
-  const MSG_META_RESP = 0x02;
-  const MSG_CHUNK_REQ = 0x03;
-  const MSG_CHUNK_DATA = 0x04;
-  const MSG_ZIP_STREAM_REQ = 0x06;
-  const MSG_TRANSFER_DONE = 0x07;
-  const MSG_TRANSFER_ERR = 0x08;
+  const MSG_META_REQ = MF.MSG_META_REQ;
+  const MSG_META_RESP = MF.MSG_META_RESP;
+  const MSG_CHUNK_REQ = MF.MSG_CHUNK_REQ;
+  const MSG_CHUNK_DATA = MF.MSG_CHUNK_DATA;
+  const MSG_ZIP_STREAM_REQ = MF.MSG_ZIP_STREAM_REQ;
+  const MSG_TRANSFER_DONE = MF.MSG_TRANSFER_DONE;
+  const MSG_TRANSFER_ERR = MF.MSG_TRANSFER_ERR;
+  const encodeFrame = MF.encodeFrame;
+  const decodeFrame = MF.decodeFrame;
   const BLOB_WARN_LIMIT = 512 * 1024 * 1024;
   const P2P_TIMEOUT_MS = 12000;
 
   let accessTicket = '';
   let contentKeyBytes = null;
+  let verifiedDomainName = '';
+  let verifiedDomainE2EEKey = null;
   let swRegPromise = null;
 
   function esc(s) {
@@ -138,40 +139,6 @@
     };
   }
 
-  function encodeFrame(msgType, streamID, fileIndex, chunkIndex, offset, payloadBytes) {
-    const payload = payloadBytes || new Uint8Array(0);
-    const out = new Uint8Array(FRAME_HEADER_LEN + payload.length);
-    out[0] = FRAME_MAGIC_0;
-    out[1] = FRAME_MAGIC_1;
-    out[2] = FRAME_VERSION;
-    out[3] = msgType;
-    const dv = new DataView(out.buffer);
-    dv.setUint32(4, streamID >>> 0, false);
-    dv.setUint32(8, fileIndex >>> 0, false);
-    dv.setUint32(12, chunkIndex >>> 0, false);
-    dv.setBigUint64(16, BigInt(offset), false);
-    dv.setUint32(24, payload.length >>> 0, false);
-    out.set(payload, FRAME_HEADER_LEN);
-    return out;
-  }
-
-  function decodeFrame(buf) {
-    const bytes = new Uint8Array(buf);
-    if (bytes.length < FRAME_HEADER_LEN || bytes[0] !== FRAME_MAGIC_0 || bytes[1] !== FRAME_MAGIC_1) {
-      throw new Error('数据帧头校验失败');
-    }
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const plen = dv.getUint32(24, false);
-    return {
-      msgType: bytes[3],
-      streamID: dv.getUint32(4, false),
-      fileIndex: dv.getUint32(8, false),
-      chunkIndex: dv.getUint32(12, false),
-      offset: Number(dv.getBigUint64(16, false)),
-      payload: bytes.slice(FRAME_HEADER_LEN, FRAME_HEADER_LEN + plen),
-    };
-  }
-
   function renderRelayDisabledCard(reasonText) {
     setBadge('无法直连', 'err');
     const el = document.createElement('div');
@@ -262,6 +229,7 @@
       try {
         const payload = {};
         if (meta.passcode_required) payload.passcode = document.getElementById('f-passcode').value;
+        let derivedE2EEKey = null;
         if (meta.domain_auth_required) {
           payload.domain_name = document.getElementById('f-domain').value.trim();
           const dpwd = document.getElementById('f-dpwd').value;
@@ -272,6 +240,7 @@
             dpwd,
           );
           payload.domain_auth_key = keys ? MC.bytesToB64Url(keys.authKey) : '';
+          derivedE2EEKey = keys ? keys.e2eeKey : null;
         }
         const vr = await apiFetch('/api/v1/public/shares/' + encodeURIComponent(token) + '/verify', {
           method: 'POST',
@@ -283,6 +252,18 @@
           return;
         }
         accessTicket = vr.data.access_ticket;
+        if (derivedE2EEKey && payload.domain_name) {
+          verifiedDomainName = vr.data.wrapped_domain || payload.domain_name;
+          verifiedDomainE2EEKey = derivedE2EEKey;
+          if (!contentKeyBytes && vr.data.wrapped_key && vr.data.share_id) {
+            contentKeyBytes = await MC.unwrapDomainKey(
+              verifiedDomainE2EEKey,
+              vr.data.wrapped_key,
+              vr.data.share_id,
+              verifiedDomainName,
+            );
+          }
+        }
         await renderShare(token);
       } catch (e) {
         errEl.textContent = e.message || String(e);
@@ -307,7 +288,78 @@
     let manifest = meta.manifest || { entries: [] };
     let displayTitle = meta.title || '未命名分享';
     if (meta.e2ee_enabled) {
+      if (!contentKeyBytes && meta.wrapped_key && verifiedDomainE2EEKey) {
+        try {
+          contentKeyBytes = await MC.unwrapDomainKey(
+            verifiedDomainE2EEKey,
+            meta.wrapped_key,
+            meta.share_id,
+            meta.wrapped_domain || verifiedDomainName,
+          );
+        } catch (e) {
+          setBadge('解包失败', 'err');
+          root.innerHTML = `<div class="alert error">域内 E2EE 密钥解包失败：${esc(e.message)}</div>`;
+          return;
+        }
+      }
       if (!contentKeyBytes) {
+        if (meta.domain_key_unlock_available) {
+          setBadge('需域密码解包', 'warn');
+          root.innerHTML = `
+            <h2>域内端到端加密（E2EE）解锁</h2>
+            <p style="color:var(--muted);font-size:13px;">此分享为有密码域内的端到端加密条目，链接未附带 <code>#k=</code> 明文密钥。请输入所属域名与域密码在浏览器本地解包解密密钥。</p>
+            <label for="f-e2ee-domain">所属域名</label>
+            <input id="f-e2ee-domain" type="text" placeholder="请输入所属域名" />
+            <label for="f-e2ee-dpwd">域密码</label>
+            <input id="f-e2ee-dpwd" type="password" placeholder="请输入域密码" />
+            <div class="actions"><button id="btn-unlock-domain-e2ee">本地解包并解密</button></div>
+            <div id="e2ee-unlock-err" class="alert error hidden"></div>
+          `;
+          document.getElementById('btn-unlock-domain-e2ee').onclick = async () => {
+            const errEl = document.getElementById('e2ee-unlock-err');
+            errEl.classList.add('hidden');
+            try {
+              const dn = document.getElementById('f-e2ee-domain').value.trim();
+              const dpwd = document.getElementById('f-e2ee-dpwd').value;
+              const keys = await MC.deriveDomainKeys(
+                globalThis.hashwasm && globalThis.hashwasm.argon2id,
+                meta.canonical_server_origin,
+                dn,
+                dpwd,
+              );
+              if (!keys) throw new Error('请输入域密码');
+              const vr = await apiFetch('/api/v1/public/shares/' + encodeURIComponent(token) + '/verify', {
+                method: 'POST',
+                body: JSON.stringify({
+                  domain_name: dn,
+                  domain_auth_key: MC.bytesToB64Url(keys.authKey),
+                }),
+              });
+              if (!vr.ok) {
+                errEl.textContent = vr.data?.error?.message || '域校验失败';
+                errEl.classList.remove('hidden');
+                return;
+              }
+              accessTicket = vr.data.access_ticket;
+              verifiedDomainName = vr.data.wrapped_domain || dn;
+              verifiedDomainE2EEKey = keys.e2eeKey;
+              if (!vr.data.wrapped_key) {
+                throw new Error('该域未包含此分享的 E2EE 密钥包裹');
+              }
+              contentKeyBytes = await MC.unwrapDomainKey(
+                verifiedDomainE2EEKey,
+                vr.data.wrapped_key,
+                vr.data.share_id || meta.share_id,
+                verifiedDomainName,
+              );
+              await renderShare(token);
+            } catch (e) {
+              errEl.textContent = e.message || String(e);
+              errEl.classList.remove('hidden');
+            }
+          };
+          return;
+        }
         setBadge('缺少密钥', 'err');
         root.innerHTML = `<div class="alert error">此分享已开启严格端到端加密（E2EE），但当前链接缺少 <code>#k=</code> 解密密钥，无法解密查看。</div>`;
         return;
@@ -403,6 +455,7 @@
   async function tryWebRTC(token, meta) {
     return new Promise((resolve, reject) => {
       let done = false;
+      const sessionId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const timer = setTimeout(() => finish(new Error('P2P_TIMEOUT')), P2P_TIMEOUT_MS);
       const ws = new WebSocket(`${wsBaseURL()}/api/v1/public/shares/${encodeURIComponent(token)}/signal`);
       const pc = new RTCPeerConnection({ iceServers: meta.ice_servers || [] });
@@ -431,11 +484,12 @@
         await pc.setLocalDescription(offer);
         ws.send(JSON.stringify({
           v: 1, type: 'rtc.offer', ts: Date.now(),
-          payload: { session_id: String(Date.now()), share_id: meta.share_id, sdp: offer.sdp },
+          payload: { session_id: sessionId, share_id: meta.share_id, sdp: offer.sdp },
         }));
       };
       ws.onmessage = async (ev) => {
         const msg = JSON.parse(ev.data);
+        if (msg.payload?.session_id && msg.payload.session_id !== sessionId) return;
         if (msg.type === 'rtc.answer') {
           await pc.setRemoteDescription({ type: 'answer', sdp: msg.payload.sdp });
         } else if (msg.type === 'rtc.ice' && msg.payload.candidate) {
@@ -449,7 +503,7 @@
         if (ev.candidate && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({
             v: 1, type: 'rtc.ice', ts: Date.now(),
-            payload: { session_id: 's', share_id: meta.share_id, candidate: ev.candidate.toJSON() },
+            payload: { session_id: sessionId, share_id: meta.share_id, candidate: ev.candidate.toJSON() },
           }));
         }
       };
@@ -474,8 +528,22 @@
     let streamPrefix = null;
 
     await new Promise((resolve, reject) => {
-      setOnMessage(async (buf) => {
-        try {
+      let settled = false;
+      const failOnce = async (err) => {
+        if (settled) return;
+        settled = true;
+        await sink.abort(err.message || String(err));
+        closeFn();
+        reject(err);
+      };
+      const queue = MF.createSerialQueue(failOnce);
+
+      setOnMessage((rawData) => {
+        queue.enqueue(async () => {
+          if (settled) return;
+          const buf = (typeof Blob !== 'undefined' && rawData instanceof Blob)
+            ? await rawData.arrayBuffer()
+            : rawData;
           const f = decodeFrame(buf);
           if (f.msgType === MSG_META_RESP) {
             const resp = JSON.parse(new TextDecoder().decode(f.payload));
@@ -515,19 +583,14 @@
             await sink.close();
             pctEl.textContent = '100% 完成';
             barEl.style.width = '100%';
+            settled = true;
             closeFn();
             resolve();
           } else if (f.msgType === MSG_TRANSFER_ERR) {
             const errObj = JSON.parse(new TextDecoder().decode(f.payload));
-            await sink.abort(errObj.message || errObj.code);
-            closeFn();
-            reject(new Error(errObj.message || errObj.code));
+            throw new Error(errObj.message || errObj.code);
           }
-        } catch (e) {
-          await sink.abort(e.message);
-          closeFn();
-          reject(e);
-        }
+        });
       });
       sendBytes(encodeFrame(MSG_META_REQ, 1, 0, 0, 0, new TextEncoder().encode(JSON.stringify({ share_id: meta.share_id }))));
     });
@@ -572,6 +635,7 @@
     const ws = new WebSocket(`${wsBaseURL()}${sr.data.ws_path}`);
     ws.binaryType = 'arraybuffer';
     let onMsg = null;
+    const earlyFrames = [];
     await new Promise((resolve, reject) => {
       ws.onopen = () => ws.send(JSON.stringify({ type: 'relay.auth', ticket: sr.data.receiver_ticket }));
       ws.onmessage = (ev) => {
@@ -582,12 +646,16 @@
           return;
         }
         if (onMsg) onMsg(ev.data);
+        else earlyFrames.push(ev.data);
       };
       ws.onerror = () => reject(new Error('中转连接失败'));
     });
     await receiveViaFrames(
       (b) => ws.send(b),
-      (fn) => { onMsg = fn; },
+      (fn) => {
+        onMsg = fn;
+        while (earlyFrames.length > 0) fn(earlyFrames.shift());
+      },
       () => ws.close(),
       meta, manifest, fileIdx || 0, zipMode, statusEl, '服务端 E2EE 中转',
     );

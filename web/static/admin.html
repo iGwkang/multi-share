@@ -60,6 +60,32 @@
       </div>
 
       <div class="card">
+        <h2>纯文本暂存策略（热更新）</h2>
+        <p style="color:var(--muted);font-size:13px;">控制服务端在过期时间内暂存纯文本的开关与大小配额，保存后立即生效并广播能力变更。</p>
+        <div class="grid">
+          <div>
+            <label>暂存状态</label>
+            <select id="tc-enabled">
+              <option value="true">开启（发布端离线仍可读）</option>
+              <option value="false">关闭（仅 P2P/中转获取）</option>
+            </select>
+          </div>
+          <div>
+            <label>单条文本上限（字节，0=不限）</label>
+            <input id="tc-max-bytes" type="number" />
+          </div>
+          <div>
+            <label>全服暂存总配额（字节，0=不限）</label>
+            <input id="tc-total-quota" type="number" />
+          </div>
+        </div>
+        <div class="actions">
+          <button id="btn-save-tc">保存文本暂存策略</button>
+        </div>
+        <div id="tc-msg" class="alert info hidden"></div>
+      </div>
+
+      <div class="card">
         <h2>在线节点</h2>
         <table>
           <thead><tr><th>NodeID</th><th>昵称</th><th>平台</th><th>所属域</th><th>来源地址</th></tr></thead>

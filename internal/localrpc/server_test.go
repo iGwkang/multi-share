@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/iGwkang/multi-share/internal/core"
+	"github.com/iGwkang/multi-share/internal/storage/clientdb"
 )
 
 func TestLocalRPCSecurityAndSettings(t *testing.T) {
@@ -64,4 +66,47 @@ func TestLocalRPCSecurityAndSettings(t *testing.T) {
 	if out.Nickname != "新设备名" {
 		t.Fatalf("期望新设备名，实际: %s", out.Nickname)
 	}
+
+	// GET /local/v1/lan/peers
+	reqLan, _ := http.NewRequest("GET", base+"/local/v1/lan/peers", nil)
+	reqLan.Header.Set("Authorization", "Bearer "+hs.Token)
+	rLan, err := http.DefaultClient.Do(reqLan)
+	if err != nil || rLan.StatusCode != http.StatusOK {
+		t.Fatalf("查询 LAN 设备失败: %v %v", rLan, err)
+	}
+	_ = rLan.Body.Close()
+
+	// PATCH /local/v1/transfers（取消已有暂停任务 + 拒绝非法 action）
+	nowMs := time.Now().UnixMilli()
+	_ = eng.DB().SaveTransferTask(context.Background(), &clientdb.TransferTaskRecord{
+		TaskID:    "task-test-1",
+		Direction: "download",
+		ShareID:   "share-test-1",
+		Title:     "demo.bin",
+		SavePath:  t.TempDir() + "/demo.bin",
+		Status:    "paused",
+		CreatedAt: nowMs,
+		UpdatedAt: nowMs,
+	})
+	reqCancel, _ := http.NewRequest("PATCH", base+"/local/v1/transfers", bytes.NewBufferString(`{"task_id":"task-test-1","action":"cancel"}`))
+	reqCancel.Header.Set("Authorization", "Bearer "+hs.Token)
+	reqCancel.Header.Set("Content-Type", "application/json")
+	rCancel, err := http.DefaultClient.Do(reqCancel)
+	if err != nil || rCancel.StatusCode != http.StatusOK {
+		t.Fatalf("取消传输任务失败: %v %v", rCancel, err)
+	}
+	_ = rCancel.Body.Close()
+	gotTask, _ := eng.DB().GetTransferTask(context.Background(), "task-test-1")
+	if gotTask == nil || gotTask.Status != "cancelled" {
+		t.Fatalf("期望任务状态为 cancelled，实际: %+v", gotTask)
+	}
+
+	reqBadAct, _ := http.NewRequest("PATCH", base+"/local/v1/transfers", bytes.NewBufferString(`{"task_id":"task-test-1","action":"invalid"}`))
+	reqBadAct.Header.Set("Authorization", "Bearer "+hs.Token)
+	reqBadAct.Header.Set("Content-Type", "application/json")
+	rBadAct, _ := http.DefaultClient.Do(reqBadAct)
+	if rBadAct.StatusCode != http.StatusBadRequest {
+		t.Fatalf("非法 action 应返回 400，实际: %d", rBadAct.StatusCode)
+	}
+	_ = rBadAct.Body.Close()
 }

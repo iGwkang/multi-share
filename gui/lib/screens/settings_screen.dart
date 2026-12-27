@@ -187,15 +187,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ),
-        if (Platform.isWindows) ...[
+        if (Platform.isWindows || Platform.isLinux) ...[
           const SizedBox(height: 12),
           Card(
             child: ListTile(
               title: const Text('注册 multishare:// 系统深链协议'),
-              subtitle: const Text('写入 HKCU\\Software\\Classes\\multishare，使浏览器按钮可一键唤起本应用', style: TextStyle(fontSize: 12)),
+              subtitle: Text(
+                Platform.isWindows
+                    ? '写入 HKCU\\Software\\Classes\\multishare，使浏览器按钮可一键唤起本应用'
+                    : '写入 ~/.local/share/applications/multi-share.desktop 并执行 xdg-mime 注册协议',
+                style: const TextStyle(fontSize: 12),
+              ),
               trailing: FilledButton.tonal(
                 onPressed: () async {
-                  final ok = await widget.state.platform.registerWindowsProtocol();
+                  final ok = Platform.isWindows
+                      ? await widget.state.platform.registerWindowsProtocol()
+                      : await widget.state.platform.registerLinuxProtocol();
                   if (!context.mounted) return;
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(content: Text(ok ? '已成功注册 multishare:// 协议' : '注册协议失败')),

@@ -180,18 +180,23 @@ type HandshakeMsg struct {
 	PinCode   string `json:"pin_code,omitempty"`
 }
 
+// NonceRotateInterval 定义默认匿名同域 mDNS nonce 轮换周期（docs/protocol.md 第 6.1 节）。
+const NonceRotateInterval = 5 * time.Minute
+
 // Server 管理局域网 TLS 监听与可选 mDNS 广播。
 type Server struct {
-	ln       net.Listener
-	mdnsSrv  *zeroconf.Server
-	nodeID   string
-	pubKey   string
-	privKey  ed25519.PrivateKey
-	openMode bool
-	pinCode  string
-	onConn   func(peerNodeID string, fc *TLSFrameConn)
-	closed   bool
-	mu       sync.Mutex
+	ln             net.Listener
+	mdnsSrv        *zeroconf.Server
+	nodeID         string
+	pubKey         string
+	privKey        ed25519.PrivateKey
+	openMode       bool
+	pinCode        string
+	domainAuthKeys [][]byte
+	onConn         func(peerNodeID string, fc *TLSFrameConn)
+	stopCh         chan struct{}
+	closed         bool
+	mu             sync.Mutex
 }
 
 // GenerateSelfSignedCert 生成临时 ECDSA 自签名 TLS 证书（身份校验交由应用层 Ed25519 互验完成）。
@@ -229,31 +234,72 @@ func StartServer(nodeID string, pub ed25519.PublicKey, priv ed25519.PrivateKey, 
 	if err != nil {
 		return nil, err
 	}
+	keysCopy := make([][]byte, 0, len(domainAuthKeys))
+	for _, k := range domainAuthKeys {
+		if len(k) > 0 {
+			cp := make([]byte, len(k))
+			copy(cp, k)
+			keysCopy = append(keysCopy, cp)
+		}
+	}
 	s := &Server{
-		ln:       ln,
-		nodeID:   nodeID,
-		pubKey:   base64.RawURLEncoding.EncodeToString(pub),
-		privKey:  priv,
-		openMode: openMode,
-		pinCode:  pinCode,
-		onConn:   onConn,
+		ln:             ln,
+		nodeID:         nodeID,
+		pubKey:         base64.RawURLEncoding.EncodeToString(pub),
+		privKey:        priv,
+		openMode:       openMode,
+		pinCode:        pinCode,
+		domainAuthKeys: keysCopy,
+		onConn:         onConn,
+		stopCh:         make(chan struct{}),
 	}
 	if advertise {
-		port := ln.Addr().(*net.TCPAddr).Port
-		var txt []string
-		instance := "ms-" + nodeID[:8]
-		if openMode {
-			txt = BuildOpenTXT(port, nickname)
-		} else {
-			nb, _ := crypto.RandomBytes(8)
-			txt = BuildDomainTXT(port, hex.EncodeToString(nb), domainAuthKeys)
-		}
-		if ms, err := zeroconf.Register(instance, protocol.MDNSServiceType, "local.", port, txt, nil); err == nil {
-			s.mdnsSrv = ms
+		s.registerMDNS(nickname)
+		if !openMode && len(keysCopy) > 0 {
+			go s.rotateNonceLoop()
 		}
 	}
 	go s.acceptLoop()
 	return s, nil
+}
+
+func (s *Server) registerMDNS(nickname string) {
+	port := s.ln.Addr().(*net.TCPAddr).Port
+	var txt []string
+	instance := "ms-" + s.nodeID[:8]
+	if s.openMode {
+		txt = BuildOpenTXT(port, nickname)
+	} else {
+		nb, _ := crypto.RandomBytes(8)
+		txt = BuildDomainTXT(port, hex.EncodeToString(nb), s.domainAuthKeys)
+	}
+	if ms, err := zeroconf.Register(instance, protocol.MDNSServiceType, "local.", port, txt, nil); err == nil {
+		s.mu.Lock()
+		old := s.mdnsSrv
+		if s.closed {
+			s.mu.Unlock()
+			ms.Shutdown()
+			return
+		}
+		s.mdnsSrv = ms
+		s.mu.Unlock()
+		if old != nil {
+			old.Shutdown()
+		}
+	}
+}
+
+func (s *Server) rotateNonceLoop() {
+	ticker := time.NewTicker(NonceRotateInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			s.registerMDNS("")
+		}
+	}
 }
 
 func (s *Server) Port() int {
@@ -320,13 +366,17 @@ func (s *Server) handleConn(conn net.Conn) {
 
 func (s *Server) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
-	if s.mdnsSrv != nil {
-		s.mdnsSrv.Shutdown()
+	close(s.stopCh)
+	ms := s.mdnsSrv
+	s.mdnsSrv = nil
+	s.mu.Unlock()
+	if ms != nil {
+		ms.Shutdown()
 	}
 	return s.ln.Close()
 }

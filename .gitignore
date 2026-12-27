@@ -44,6 +44,7 @@ gui/android/app/libs/*.aar
 gui/android/app/libs/*.jar
 gui/android/.kotlin/
 gui/ios/Frameworks/*.xcframework
+gui/ios/Flutter/MshareCore.xcconfig
 gui/build/
 gui/mshare-core
 gui/mshare-core.exe

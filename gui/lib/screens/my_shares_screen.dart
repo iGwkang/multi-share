@@ -60,6 +60,9 @@ class MySharesScreen extends StatelessWidget {
     if (paths.isEmpty) return;
     try {
       await state.api?.rebindShareSource(s.shareId, paths);
+      if (state.platform.isIOS) {
+        await state.persistIOSBookmarksForShare(s.shareId, paths);
+      }
       await state.refreshAll();
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已重新绑定源文件并同步')));
@@ -67,6 +70,158 @@ class MySharesScreen extends StatelessWidget {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('重绑失败：$e')));
     }
+  }
+
+  Future<void> _editShare(BuildContext context, LocalShare s) async {
+    final titleCtrl = TextEditingController(text: s.title);
+    final passCtrl = TextEditingController();
+    final maxDlCtrl = TextEditingController(text: s.maxDownloads?.toString() ?? '');
+    var vis = s.visibilityMode;
+    var reqDomainAuth = s.requireDomainAuth;
+    var pubProfile = s.publicProfileVisible;
+    var clearPasscode = false;
+    final selectedKeys = <String>{
+      for (final t in s.targets)
+        if (t.domainName.isNotEmpty) '${t.serverId}::${t.domainName}',
+    };
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (dctx) => StatefulBuilder(
+        builder: (dctx, setLocal) => AlertDialog(
+          title: const Text('编辑分享属性'),
+          content: SizedBox(
+            width: 460,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: titleCtrl,
+                    decoration: const InputDecoration(labelText: '分享标题', border: OutlineInputBorder(), isDense: true),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    initialValue: vis,
+                    decoration: const InputDecoration(labelText: '可见范围', border: OutlineInputBorder(), isDense: true),
+                    items: const [
+                      DropdownMenuItem(value: 'all_domains', child: Text('全部已加入域')),
+                      DropdownMenuItem(value: 'selected_domains', child: Text('指定 (服务端, 域名)')),
+                      DropdownMenuItem(value: 'link_only', child: Text('仅链接可见（单独分享）')),
+                    ],
+                    onChanged: (v) => setLocal(() {
+                      vis = v ?? vis;
+                      if (vis == 'link_only') {
+                        pubProfile = false;
+                        reqDomainAuth = false;
+                      }
+                    }),
+                  ),
+                  if (vis == 'selected_domains' && state.domains.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      children: state.domains.map((d) {
+                        final key = '${d.serverId}::${d.domainName}';
+                        return FilterChip(
+                          label: Text('${d.serverName}/${d.domainName}${d.hasPassword ? ' 🔒' : ''}'),
+                          selected: selectedKeys.contains(key),
+                          onSelected: (on) => setLocal(() {
+                            if (on) {
+                              selectedKeys.add(key);
+                            } else {
+                              selectedKeys.remove(key);
+                            }
+                          }),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: passCtrl,
+                    decoration: InputDecoration(
+                      labelText: s.hasPasscode ? '新提取码（留空保持不变）' : '设置提取码（可选）',
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  if (s.hasPasscode)
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: clearPasscode,
+                      onChanged: (v) => setLocal(() => clearPasscode = v ?? false),
+                      title: const Text('清除现有提取码', style: TextStyle(fontSize: 13)),
+                    ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: maxDlCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: '最大下载次数（留空不限）',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('打开链接时要求校验所属域密码', style: TextStyle(fontSize: 13)),
+                    value: reqDomainAuth,
+                    onChanged: vis == 'link_only' ? null : (v) => setLocal(() => reqDomainAuth = v),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('显示在个人分享主页', style: TextStyle(fontSize: 13)),
+                    value: pubProfile,
+                    onChanged: (vis == 'link_only' || s.e2eeEnabled || reqDomainAuth)
+                        ? null
+                        : (v) => setLocal(() => pubProfile = v),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dctx).pop(false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.of(dctx).pop(true), child: const Text('保存更新')),
+          ],
+        ),
+      ),
+    );
+
+    if (saved == true) {
+      String? passcodeOpt;
+      if (clearPasscode) {
+        passcodeOpt = '';
+      } else if (passCtrl.text.trim().isNotEmpty) {
+        passcodeOpt = passCtrl.text.trim();
+      }
+      final maxDl = int.tryParse(maxDlCtrl.text.trim());
+      try {
+        await state.api?.updateShare(UpdateShareOptions(
+          shareId: s.shareId,
+          title: titleCtrl.text.trim().isEmpty ? s.title : titleCtrl.text.trim(),
+          visibilityMode: vis,
+          domains: vis == 'selected_domains' ? selectedKeys.toList() : const [],
+          passcode: passcodeOpt,
+          requireDomainAuth: reqDomainAuth,
+          maxDownloads: maxDl,
+          publicProfileVisible: pubProfile,
+        ));
+        await state.refreshAll();
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已保存并同步分享更新')));
+        }
+      } catch (e) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('更新失败：$e')));
+        }
+      }
+    }
+    titleCtrl.dispose();
+    passCtrl.dispose();
+    maxDlCtrl.dispose();
   }
 
   void _showURLs(BuildContext context, LocalShare s) {
@@ -126,7 +281,8 @@ class MySharesScreen extends StatelessWidget {
                     itemCount: shares.length,
                     itemBuilder: (ctx, i) {
                       final s = shares[i];
-                      final isErr = s.status == 'source_missing' || s.status == 'source_modified';
+                      final iosStale = state.iosStaleShareIds.contains(s.shareId);
+                      final isErr = s.status == 'source_missing' || s.status == 'source_modified' || iosStale;
                       return Card(
                         margin: const EdgeInsets.only(bottom: 10),
                         child: ListTile(
@@ -159,6 +315,12 @@ class MySharesScreen extends StatelessWidget {
                                   label: Text('源文件已变更', style: TextStyle(fontSize: 10, color: Colors.redAccent)),
                                   visualDensity: VisualDensity.compact,
                                 ),
+                              if (iosStale)
+                                const Chip(
+                                  backgroundColor: Color(0x33F59E0B),
+                                  label: Text('授权书签已失效', style: TextStyle(fontSize: 10, color: Colors.amber)),
+                                  visualDensity: VisualDensity.compact,
+                                ),
                             ],
                           ),
                           subtitle: Text('${formatBytes(s.totalSize)} · ${_expiryText(s.expiresAt)} · URL数：${s.targets.length}'),
@@ -170,6 +332,11 @@ class MySharesScreen extends StatelessWidget {
                                   onPressed: () => _rebindSource(context, s),
                                   child: const Text('重选文件'),
                                 ),
+                              IconButton(
+                                tooltip: '编辑属性',
+                                icon: const Icon(Icons.edit_outlined),
+                                onPressed: () => _editShare(context, s),
+                              ),
                               IconButton(
                                 tooltip: '查看链接与二维码',
                                 icon: const Icon(Icons.link),

@@ -19,7 +19,7 @@ import (
 	"github.com/iGwkang/multi-share/internal/storage/serverdb"
 )
 
-const Version = "0.1.0"
+const Version = "1.0.0-rc1"
 
 // App 聚合 mshare-server 所有运行组件，便于主程序与端到端测试共同复用。
 type App struct {

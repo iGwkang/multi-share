@@ -503,9 +503,12 @@ type PublicShareResp struct {
 	TotalSize             int64       `json:"total_size"`
 	FileCount             int         `json:"file_count"`
 	SHA256                string      `json:"sha256,omitempty"`
-	Manifest              *Manifest   `json:"manifest,omitempty"`
-	EncryptedManifest     string      `json:"encrypted_manifest,omitempty"`
-	E2EEEnabled           bool        `json:"e2ee_enabled"`
+	Manifest                 *Manifest   `json:"manifest,omitempty"`
+	EncryptedManifest        string      `json:"encrypted_manifest,omitempty"`
+	WrappedKey               string      `json:"wrapped_key,omitempty"`
+	WrappedDomain            string      `json:"wrapped_domain,omitempty"`
+	DomainKeyUnlockAvailable bool        `json:"domain_key_unlock_available,omitempty"`
+	E2EEEnabled              bool        `json:"e2ee_enabled"`
 	TextCached            bool        `json:"text_cached"`
 	PasscodeRequired      bool        `json:"passcode_required"`
 	DomainAuthRequired    bool        `json:"domain_auth_required"`
@@ -527,9 +530,12 @@ type PublicVerifyReq struct {
 }
 
 type PublicVerifyResp struct {
-	AccessTicket string   `json:"access_ticket"`
-	ExpiresAt    int64    `json:"expires_at"`
-	Scope        []string `json:"scope"`
+	AccessTicket  string   `json:"access_ticket"`
+	ExpiresAt     int64    `json:"expires_at"`
+	Scope         []string `json:"scope"`
+	ShareID       string   `json:"share_id,omitempty"`
+	WrappedKey    string   `json:"wrapped_key,omitempty"`
+	WrappedDomain string   `json:"wrapped_domain,omitempty"`
 }
 
 type PublicTextResp struct {

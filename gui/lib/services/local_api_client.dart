@@ -45,6 +45,9 @@ class LocalApiClient {
       case 'POST':
         res = await _http.post(uri, headers: _headers, body: body != null ? jsonEncode(body) : null);
         break;
+      case 'PUT':
+        res = await _http.put(uri, headers: _headers, body: body != null ? jsonEncode(body) : null);
+        break;
       case 'PATCH':
         res = await _http.patch(uri, headers: _headers, body: body != null ? jsonEncode(body) : null);
         break;
@@ -133,6 +136,10 @@ class LocalApiClient {
     return PublishResult.fromJson(j);
   }
 
+  Future<void> updateShare(UpdateShareOptions opts) async {
+    await _request('PUT', '/local/v1/shares', body: opts.toJson());
+  }
+
   Future<({List<ShareURL> urls, bool rebuilt})> renewShare({
     required String shareId,
     required String ttlPreset,
@@ -206,8 +213,28 @@ class LocalApiClient {
     );
   }
 
+  Future<void> controlTransfer(String taskId, String action) async {
+    await _request('PATCH', '/local/v1/transfers', body: {
+      'task_id': taskId,
+      'action': action,
+    });
+  }
+
   Future<void> deleteTransfer(String taskId) async {
     await _request('DELETE', '/local/v1/transfers?task_id=${Uri.encodeQueryComponent(taskId)}');
+  }
+
+  Future<({bool lanOpen, int lanPort, List<LanPeer> peers})> listLanPeers() async {
+    final j = await _request('GET', '/local/v1/lan/peers');
+    final peers = ((j['peers'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(LanPeer.fromJson)
+        .toList();
+    return (
+      lanOpen: (j['lan_open'] ?? false) as bool,
+      lanPort: ((j['lan_port'] ?? 0) as num).toInt(),
+      peers: peers,
+    );
   }
 
   Future<int> toggleLanOpenMode({required bool enable, String pin = ''}) async {

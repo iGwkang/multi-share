@@ -19,11 +19,19 @@ gomobile bind -target=android/arm64,android/amd64 -androidapi 24 -ldflags=-check
 
 在 `gui/android/app/build.gradle.kts`（或 `.gradle`）中确保包含 `implementation(files("libs/msharecore.aar"))` 后，`MainActivity.kt` 会通过反射自动调用 `msharemobile.Msharemobile.start/stop`。
 
-## 构建 iOS `.xcframework`（需 macOS + Xcode）
+## 构建 iOS `.xcframework`（需 macOS + Xcode，或由 GitHub Actions 自动构建）
 
 ```bash
 gomobile init
-gomobile bind -target=ios -ldflags=-checklinkname=0 -o gui/ios/Frameworks/MshareCore.xcframework ./mobile
+gomobile bind -target=ios -iosversion 15.0 -ldflags=-checklinkname=0 -o gui/ios/Frameworks/MshareCore.xcframework ./mobile
 ```
 
-在 Xcode Runner Target 的 **Frameworks, Libraries, and Embedded Content** 中拖入 `MshareCore.xcframework`（设置为 Do Not Embed 或按静态框架链接）。
+创建 `gui/ios/Flutter/MshareCore.xcconfig`（`Debug.xcconfig` / `Release.xcconfig` 已通过 `#include?` 自动可选加载，无需手改 Xcode 工程文件）：
+
+```text
+FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*] = $(inherited) "$(PROJECT_DIR)/Frameworks/MshareCore.xcframework/ios-arm64"
+FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*] = $(inherited) "$(PROJECT_DIR)/Frameworks/MshareCore.xcframework/ios-arm64_x86_64-simulator"
+OTHER_LDFLAGS = $(inherited) -framework MshareCore -framework Security -framework SystemConfiguration -framework CFNetwork -lresolv
+```
+
+在无 Apple 开发者账号时，GitHub Actions（`.github/workflows/release.yml`）会自动构建内嵌 `MshareCore.xcframework` 的 `multi-share-ios-unsigned.ipa`（可使用 AltStore / Sideloadly / SideStore 等侧载工具安装）与 ad-hoc 签名的 macOS Universal `.dmg`（首次运行若遇 Gatekeeper 提示，可执行 `xattr -cr /Applications/multi-share.app` 后打开）。

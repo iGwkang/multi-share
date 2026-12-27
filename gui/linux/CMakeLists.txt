@@ -44,6 +44,16 @@ function(APPLY_STANDARD_SETTINGS TARGET)
   target_compile_options(${TARGET} PRIVATE -Wall -Werror)
   target_compile_options(${TARGET} PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O3>")
   target_compile_definitions(${TARGET} PRIVATE "$<$<NOT:$<CONFIG:Debug>>:NDEBUG>")
+  # 尽量静态链接 libgcc/libstdc++ 运行时（并隐藏静态库导出符号，避免与插件/系统冲突）；
+  # 注意：libflutter_linux_gtk.so、libapp.so 及 GTK3/GLib/EGL 等系统图形栈需动态链接，无法启用全量 -static。
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(${TARGET} PRIVATE
+      -static-libgcc
+      -static-libstdc++
+      -Wl,--exclude-libs,libstdc++.a
+      -Wl,--exclude-libs,libgcc_eh.a
+    )
+  endif()
 endfunction()
 
 # Flutter library and tool build rules.

@@ -41,5 +41,11 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于同域局域网直连加速及零服务器局域网文件互传</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_multishare._tcp</string>
+	</array>
 </dict>
 </plist>

@@ -1,5 +1,17 @@
 # Project-level configuration.
 cmake_minimum_required(VERSION 3.14)
+
+# 静态链接 MSVC C/C++ 运行时（Release/Profile 使用 /MT，Debug 使用 /MTd），
+# 减少 runner 及 C++ 插件对 VCRUNTIME140/MSVCP140 DLL 的依赖。
+# 必须在 project() 之前设置；DEFAULT 变量防止 3.14 子目录将 CMP0091 重置为 OLD。
+if(WIN32)
+  set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
+  if(POLICY CMP0091)
+    cmake_policy(SET CMP0091 NEW)
+  endif()
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 project(multi_share_gui LANGUAGES CXX)
 
 # The name of the executable created for the application. Change this to change

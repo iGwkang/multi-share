@@ -292,6 +292,7 @@ class TransferTask {
   final String savePath;
   final int totalBytes;
   final int transferredBytes;
+  final int speedBps;
   final String transportMode;
   final String status;
   final String errorCode;
@@ -307,6 +308,7 @@ class TransferTask {
     required this.savePath,
     required this.totalBytes,
     required this.transferredBytes,
+    this.speedBps = 0,
     required this.transportMode,
     required this.status,
     required this.errorCode,
@@ -323,12 +325,99 @@ class TransferTask {
         savePath: (j['save_path'] ?? '') as String,
         totalBytes: ((j['total_bytes'] ?? 0) as num).toInt(),
         transferredBytes: ((j['transferred_bytes'] ?? 0) as num).toInt(),
+        speedBps: ((j['speed_bps'] ?? 0) as num).toInt(),
         transportMode: (j['transport_mode'] ?? '') as String,
         status: (j['status'] ?? '') as String,
         errorCode: (j['error_code'] ?? '') as String,
         errorMessage: (j['error_message'] ?? '') as String,
         updatedAt: ((j['updated_at'] ?? 0) as num).toInt(),
       );
+}
+
+class ManifestEntry {
+  final int index;
+  final String path;
+  final int size;
+  final String mime;
+
+  const ManifestEntry({
+    required this.index,
+    required this.path,
+    required this.size,
+    this.mime = '',
+  });
+
+  factory ManifestEntry.fromJson(Map<String, dynamic> j) => ManifestEntry(
+        index: ((j['index'] ?? 0) as num).toInt(),
+        path: (j['path'] ?? '') as String,
+        size: ((j['size'] ?? 0) as num).toInt(),
+        mime: (j['mime'] ?? '') as String,
+      );
+}
+
+class LanPeer {
+  final String mode;
+  final String host;
+  final int port;
+  final String nickname;
+  final bool matchedDomain;
+
+  const LanPeer({
+    required this.mode,
+    required this.host,
+    required this.port,
+    this.nickname = '',
+    this.matchedDomain = false,
+  });
+
+  factory LanPeer.fromJson(Map<String, dynamic> j) => LanPeer(
+        mode: (j['mode'] ?? '') as String,
+        host: (j['host'] ?? '') as String,
+        port: ((j['port'] ?? 0) as num).toInt(),
+        nickname: (j['nickname'] ?? '') as String,
+        matchedDomain: (j['matched_domain'] ?? false) as bool,
+      );
+}
+
+class UpdateShareOptions {
+  final String shareId;
+  final String title;
+  final String visibilityMode;
+  final List<String> domains;
+  final String? passcode;
+  final bool requireDomainAuth;
+  final String authDomainName;
+  final int? maxDownloads;
+  final bool publicProfileVisible;
+
+  const UpdateShareOptions({
+    required this.shareId,
+    required this.title,
+    required this.visibilityMode,
+    this.domains = const [],
+    this.passcode,
+    this.requireDomainAuth = false,
+    this.authDomainName = '',
+    this.maxDownloads,
+    this.publicProfileVisible = false,
+  });
+
+  Map<String, dynamic> toJson() {
+    final m = <String, dynamic>{
+      'share_id': shareId,
+      'title': title,
+      'visibility_mode': visibilityMode,
+      'domains': domains,
+      'require_domain_auth': requireDomainAuth,
+      'auth_domain_name': authDomainName,
+      'max_downloads': maxDownloads,
+      'public_profile_visible': publicProfileVisible,
+    };
+    if (passcode != null) {
+      m['passcode'] = passcode;
+    }
+    return m;
+  }
 }
 
 class ShareURL {
@@ -395,6 +484,8 @@ class LinkInspection {
   final String decryptedName;
   final String estimatedPath;
   final Map<String, dynamic> meta;
+  final List<ManifestEntry> entries;
+  final String cachedTextPreview;
 
   const LinkInspection({
     required this.rawUrl,
@@ -404,21 +495,35 @@ class LinkInspection {
     required this.decryptedName,
     required this.estimatedPath,
     required this.meta,
+    this.entries = const [],
+    this.cachedTextPreview = '',
   });
 
-  factory LinkInspection.fromJson(Map<String, dynamic> j) => LinkInspection(
-        rawUrl: (j['raw_url'] ?? '') as String,
-        serverBaseUrl: (j['server_base_url'] ?? '') as String,
-        shareToken: (j['share_token'] ?? '') as String,
-        hasHashKey: (j['has_hash_key'] ?? false) as bool,
-        decryptedName: (j['decrypted_name'] ?? '') as String,
-        estimatedPath: (j['estimated_path'] ?? 'unavailable') as String,
-        meta: (j['meta'] as Map<String, dynamic>?) ?? const {},
-      );
+  factory LinkInspection.fromJson(Map<String, dynamic> j) {
+    final meta = (j['meta'] as Map<String, dynamic>?) ?? const {};
+    final dm = j['decrypted_manifest'] as Map<String, dynamic>?;
+    final rawManifest = dm ?? (meta['manifest'] as Map<String, dynamic>?);
+    final rawEntries = (rawManifest?['entries'] as List?) ?? const [];
+    return LinkInspection(
+      rawUrl: (j['raw_url'] ?? '') as String,
+      serverBaseUrl: (j['server_base_url'] ?? '') as String,
+      shareToken: (j['share_token'] ?? '') as String,
+      hasHashKey: (j['has_hash_key'] ?? false) as bool,
+      decryptedName: (j['decrypted_name'] ?? '') as String,
+      estimatedPath: (j['estimated_path'] ?? 'unavailable') as String,
+      meta: meta,
+      entries: rawEntries
+          .whereType<Map<String, dynamic>>()
+          .map(ManifestEntry.fromJson)
+          .toList(),
+      cachedTextPreview: (j['cached_text_preview'] ?? '') as String,
+    );
+  }
 
   bool get unlocked => (meta['unlocked'] ?? false) as bool;
   bool get passcodeRequired => (meta['passcode_required'] ?? false) as bool;
   bool get domainAuthRequired => (meta['domain_auth_required'] ?? false) as bool;
+  bool get domainKeyUnlockAvailable => (meta['domain_key_unlock_available'] ?? false) as bool;
   bool get e2eeEnabled => (meta['e2ee_enabled'] ?? false) as bool;
   bool get relayEnabled => (meta['relay_enabled'] ?? false) as bool;
   bool get publisherOnline => (meta['publisher_online'] ?? false) as bool;

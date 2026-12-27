@@ -3,6 +3,8 @@ package tlsutil
 import (
 	"crypto/tls"
 	"fmt"
+	"log/slog"
+	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -41,6 +43,17 @@ func BuildServer(cfg *config.Config, handler http.Handler) (*http.Server, func()
 		srv.TLSConfig = mgr.TLSConfig()
 		srv.TLSConfig.MinVersion = tls.VersionTLS12
 		return srv, func() error {
+			// 同时监听 :80 提供 HTTP-01 挑战与 HTTP -> HTTPS 自动跳转
+			var challengeSrv *http.Server
+			if ln80, err := net.Listen("tcp", ":80"); err == nil {
+				challengeSrv = &http.Server{Handler: mgr.HTTPHandler(nil)}
+				go func() {
+					_ = challengeSrv.Serve(ln80)
+				}()
+				defer challengeSrv.Close()
+			} else {
+				slog.Warn("ACME :80 监听失败，将仅通过 TLS-ALPN-01 完成证书签发", "err", err)
+			}
 			return srv.ListenAndServeTLS("", "")
 		}, nil
 	default:

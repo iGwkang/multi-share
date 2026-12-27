@@ -203,6 +203,7 @@ func (s *Server) buildMux() *http.ServeMux {
 	})
 
 	mux.HandleFunc("GET /local/v1/shares", func(w http.ResponseWriter, r *http.Request) {
+		eng.RefreshShareSources(r.Context())
 		list, err := eng.DB().ListLocalShares(r.Context(), r.URL.Query().Get("status"))
 		if err != nil {
 			writeErr(w, err)
@@ -213,6 +214,18 @@ func (s *Server) buildMux() *http.ServeMux {
 			list[i].Targets = targets
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"shares": list})
+	})
+	mux.HandleFunc("PUT /local/v1/shares", func(w http.ResponseWriter, r *http.Request) {
+		var opts core.UpdateShareOptions
+		if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+			writeErr(w, err)
+			return
+		}
+		if err := eng.UpdateShare(r.Context(), opts); err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /local/v1/shares", func(w http.ResponseWriter, r *http.Request) {
 		var opts core.PublishOptions
@@ -287,12 +300,38 @@ func (s *Server) buildMux() *http.ServeMux {
 	})
 
 	mux.HandleFunc("GET /local/v1/transfers", func(w http.ResponseWriter, r *http.Request) {
-		tasks, err := eng.DB().ListTransferTasks(r.Context())
+		tasks, err := eng.ListTransferTasks(r.Context())
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"transfers": tasks})
+	})
+	mux.HandleFunc("PATCH /local/v1/transfers", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			TaskID string `json:"task_id"`
+			Action string `json:"action"` // pause | resume | cancel
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		var err error
+		switch req.Action {
+		case "pause":
+			err = eng.PauseTransfer(req.TaskID)
+		case "resume":
+			err = eng.ResumeTransfer(r.Context(), req.TaskID)
+		case "cancel":
+			err = eng.CancelTransfer(r.Context(), req.TaskID)
+		default:
+			err = protocol.NewError(protocol.ErrBadRequest, "action 仅支持 pause|resume|cancel")
+		}
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /local/v1/transfers", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -326,6 +365,19 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("DELETE /local/v1/transfers", func(w http.ResponseWriter, r *http.Request) {
 		_ = eng.DB().DeleteTransferTask(r.Context(), r.URL.Query().Get("task_id"))
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("GET /local/v1/lan/peers", func(w http.ResponseWriter, r *http.Request) {
+		peers, err := eng.BrowseLANPeers(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"lan_open": eng.LANOpenEnabled(),
+			"lan_port": eng.LANPort(),
+			"peers":    peers,
+		})
 	})
 
 	mux.HandleFunc("POST /local/v1/lan/toggle", func(w http.ResponseWriter, r *http.Request) {

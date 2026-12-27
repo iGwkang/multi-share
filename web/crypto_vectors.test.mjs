@@ -8,10 +8,11 @@ import vm from 'node:vm';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 
-// 在 Node 环境加载与浏览器完全相同的 UMD hash-wasm 与 crypto.js
+// 在 Node 环境加载与浏览器完全相同的 UMD hash-wasm、crypto.js 与 frames.js
 function loadBrowserCrypto() {
   const argonCode = fs.readFileSync(path.join(__dirname, 'static', 'vendor', 'argon2.umd.min.js'), 'utf8');
   const cryptoCode = fs.readFileSync(path.join(__dirname, 'static', 'crypto.js'), 'utf8');
+  const framesCode = fs.readFileSync(path.join(__dirname, 'static', 'frames.js'), 'utf8');
 
   const sandbox = {
     globalThis: null,
@@ -21,6 +22,7 @@ function loadBrowserCrypto() {
     Uint8Array,
     DataView,
     ArrayBuffer,
+    BigInt,
     URL,
     atob: globalThis.atob,
     btoa: globalThis.btoa,
@@ -32,7 +34,12 @@ function loadBrowserCrypto() {
   vm.createContext(sandbox);
   vm.runInContext(argonCode, sandbox);
   vm.runInContext(cryptoCode, sandbox);
-  return { hashwasm: sandbox.hashwasm, MShareCrypto: sandbox.MShareCrypto };
+  vm.runInContext(framesCode, sandbox);
+  return {
+    hashwasm: sandbox.hashwasm,
+    MShareCrypto: sandbox.MShareCrypto,
+    MShareFrames: sandbox.MShareFrames,
+  };
 }
 
 test('浏览器 JS/WASM 与 Go/Dart 固化测试向量逐字节一致', async () => {
@@ -145,4 +152,49 @@ test('浏览器 JS/WASM 与 Go/Dart 固化测试向量逐字节一致', async ()
       chunkEnv,
     ),
   );
+});
+
+test('浏览器帧编解码往返一致且异步帧队列严格串行保序', async () => {
+  const { MShareFrames } = loadBrowserCrypto();
+
+  const payload = new TextEncoder().encode('hello-frame-payload');
+  const encoded = MShareFrames.encodeFrame(
+    MShareFrames.MSG_CHUNK_DATA,
+    7,
+    2,
+    15,
+    983040,
+    payload,
+  );
+  const decoded = MShareFrames.decodeFrame(encoded);
+  assert.equal(decoded.msgType, MShareFrames.MSG_CHUNK_DATA);
+  assert.equal(decoded.streamID, 7);
+  assert.equal(decoded.fileIndex, 2);
+  assert.equal(decoded.chunkIndex, 15);
+  assert.equal(decoded.offset, 983040);
+  assert.deepEqual(decoded.payload, payload);
+
+  // 模拟前片耗时远长于后片，验证串行队列绝不发生乱序落盘
+  const order = [];
+  const errors = [];
+  const q = MShareFrames.createSerialQueue((e) => errors.push(e));
+  const delays = [40, 15, 2, 1];
+  delays.forEach((ms, idx) => {
+    q.enqueue(async () => {
+      await new Promise((r) => setTimeout(r, ms));
+      order.push(idx);
+    });
+  });
+  q.enqueue(async () => {
+    order.push('done');
+  });
+  await q.drain();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(order, [0, 1, 2, 3, 'done']);
+
+  // 回归检查：app.js 已修复写死 session_id、接入串行队列与域内 E2EE unwrapDomainKey
+  const appCode = fs.readFileSync(path.join(__dirname, 'static', 'app.js'), 'utf8');
+  assert.ok(!appCode.includes("session_id: 's'"), 'app.js 不得包含硬编码 session_id');
+  assert.ok(appCode.includes('createSerialQueue'), 'app.js 必须使用串行帧队列');
+  assert.ok(appCode.includes('unwrapDomainKey'), 'app.js 必须支持域内 E2EE 解包');
 });

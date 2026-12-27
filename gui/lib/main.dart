@@ -55,21 +55,28 @@ class _MultiShareAppState extends State<MultiShareApp> {
       _state.queueDeepLink(uri);
       _handlePendingDeepLink();
     };
+    _platform.onSharedIntent = _handleSharedIntent;
     _platform.init();
     _state.bootstrap().then((_) async {
       _handlePendingDeepLink();
       if (_platform.isAndroid) {
         final shared = await _platform.getInitialSharedIntent();
         if (shared != null) {
-          if (shared['kind'] == 'text') {
-            _openPublishDialog(initialText: shared['text'] as String?);
-          } else if (shared['kind'] == 'files') {
-            final uris = (shared['uris'] as List?)?.cast<String>();
-            _openPublishDialog(initialPaths: uris);
-          }
+          _handleSharedIntent(shared);
         }
       }
     });
+  }
+
+  void _handleSharedIntent(Map<String, dynamic> shared) {
+    if (shared['kind'] == 'text') {
+      _openPublishDialog(initialText: shared['text'] as String?);
+    } else if (shared['kind'] == 'files') {
+      final uris = (shared['uris'] as List?)?.cast<String>();
+      if (uris != null && uris.isNotEmpty) {
+        _openPublishDialog(initialPaths: uris);
+      }
+    }
   }
 
   @override
@@ -86,12 +93,97 @@ class _MultiShareAppState extends State<MultiShareApp> {
       _openLinkPreviewDialog(initialUrl: uri.toString());
     } else if (uri.host == 'join') {
       setState(() => _selectedIndex = 0);
+      _openJoinDeepLinkDialog(
+        serverUrl: uri.queryParameters['server'] ?? '',
+        domainName: uri.queryParameters['domain'] ?? '',
+      );
     }
+  }
+
+  Future<void> _openJoinDeepLinkDialog({
+    required String serverUrl,
+    required String domainName,
+  }) async {
+    final ctx = _navKey.currentContext;
+    if (ctx == null || _state.api == null) return;
+    final srvCtrl = TextEditingController(text: serverUrl);
+    final domCtrl = TextEditingController(text: domainName);
+    final pwdCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: ctx,
+      builder: (dctx) => AlertDialog(
+        title: const Text('通过深链加入域'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: srvCtrl,
+              decoration: const InputDecoration(
+                labelText: '服务端地址（留空使用已添加的首个服务端）',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: domCtrl,
+              decoration: const InputDecoration(
+                labelText: '域名称',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: pwdCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: '域密码（留空表示无密码域）',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(dctx).pop(false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.of(dctx).pop(true), child: const Text('确认加入')),
+        ],
+      ),
+    );
+    if (ok == true && domCtrl.text.trim().isNotEmpty) {
+      try {
+        var targetServer = srvCtrl.text.trim();
+        if (targetServer.isNotEmpty) {
+          final exists = (_state.status?.servers ?? const <ServerStatus>[])
+              .any((s) => s.baseUrl == targetServer || s.name == targetServer || s.serverId == targetServer);
+          if (!exists) {
+            await _state.api!.addServer(url: targetServer);
+            await Future<void>.delayed(const Duration(milliseconds: 800));
+            await _state.refreshAll();
+          }
+        }
+        await _state.api!.joinDomain(
+          server: targetServer,
+          domain: domCtrl.text.trim(),
+          password: pwdCtrl.text,
+        );
+        await _state.refreshAll();
+      } catch (e) {
+        if (ctx.mounted) {
+          ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text('加入域失败：$e')));
+        }
+      }
+    }
+    srvCtrl.dispose();
+    domCtrl.dispose();
+    pwdCtrl.dispose();
   }
 
   Future<void> _openPublishDialog({String? initialText, List<String>? initialPaths}) async {
     final ctx = _navKey.currentContext;
     if (ctx == null || _state.api == null) return;
+    List<String> publishedPaths = const [];
     final res = await showDialog<PublishResult>(
       context: ctx,
       builder: (_) => PublishDialog(
@@ -99,10 +191,16 @@ class _MultiShareAppState extends State<MultiShareApp> {
         domains: _state.domains,
         initialText: initialText,
         initialPaths: initialPaths,
-        onPublish: (opts) => _state.api!.publishShare(opts),
+        onPublish: (opts) {
+          publishedPaths = opts.paths;
+          return _state.api!.publishShare(opts);
+        },
       ),
     );
     if (res != null && ctx.mounted) {
+      if (_platform.isIOS && res.kind != 'text' && publishedPaths.isNotEmpty) {
+        await _state.persistIOSBookmarksForShare(res.shareId, publishedPaths);
+      }
       await _state.refreshAll();
       if (!ctx.mounted) return;
       await showDialog<void>(
@@ -142,6 +240,7 @@ class _MultiShareAppState extends State<MultiShareApp> {
           String passcode = '',
           String domainName = '',
           String domainPassword = '',
+          int fileIndex = 0,
           bool zipMode = false,
         }) async {
           final r = await _state.api!.downloadLink(
@@ -150,6 +249,7 @@ class _MultiShareAppState extends State<MultiShareApp> {
             passcode: passcode,
             domainName: domainName,
             domainPassword: domainPassword,
+            fileIndex: fileIndex,
             zipMode: zipMode,
           );
           await _state.refreshAll();

@@ -48,6 +48,11 @@
     document.getElementById('relay-max-bytes').value = d.relay.max_file_bytes;
     document.getElementById('relay-rate-bps').value = d.relay.rate_limit_bps;
     document.getElementById('relay-conn-bps').value = d.relay.per_conn_bps;
+    if (d.text_cache) {
+      document.getElementById('tc-enabled').value = String(!!d.text_cache.enabled);
+      document.getElementById('tc-max-bytes').value = d.text_cache.max_bytes;
+      document.getElementById('tc-total-quota').value = d.text_cache.total_quota_bytes;
+    }
 
     const nodesRes = await api('/api/v1/admin/nodes');
     document.getElementById('nodes-body').innerHTML = (nodesRes.data.nodes || []).map((n) => `
@@ -112,6 +117,27 @@
     if (res.status === 200) {
       msg.className = 'alert info';
       msg.textContent = '已保存并向在线客户端广播最新中转能力。';
+      await loadAll();
+    } else {
+      msg.className = 'alert error';
+      msg.textContent = res.data?.error?.message || '保存失败';
+    }
+  };
+
+  document.getElementById('btn-save-tc').onclick = async () => {
+    const msg = document.getElementById('tc-msg');
+    const res = await api('/api/v1/admin/text-cache', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        enabled: document.getElementById('tc-enabled').value === 'true',
+        max_bytes: Number(document.getElementById('tc-max-bytes').value || 0),
+        total_quota_bytes: Number(document.getElementById('tc-total-quota').value || 0),
+      }),
+    });
+    msg.classList.remove('hidden');
+    if (res.status === 200) {
+      msg.className = 'alert info';
+      msg.textContent = '已保存文本暂存策略并广播最新能力。';
       await loadAll();
     } else {
       msg.className = 'alert error';

@@ -229,6 +229,7 @@ type TransferTaskRecord struct {
 	SavePath         string `json:"save_path"`
 	TotalBytes       int64  `json:"total_bytes"`
 	TransferredBytes int64  `json:"transferred_bytes"`
+	SpeedBps         int64  `json:"speed_bps,omitempty"`
 	ChunkSize        int    `json:"chunk_size"`
 	BitmapBlob       []byte `json:"-"`
 	TransportMode    string `json:"transport_mode"`
@@ -553,6 +554,46 @@ func (d *DB) ListTransferTasks(ctx context.Context) ([]TransferTaskRecord, error
 		list = append(list, r)
 	}
 	return list, rows.Err()
+}
+
+func (d *DB) GetTransferTask(ctx context.Context, taskID string) (*TransferTaskRecord, error) {
+	var r TransferTaskRecord
+	err := d.sqlDB.QueryRowContext(ctx, `
+		SELECT task_id, direction, share_id, share_url, COALESCE(source_server_id, ''), peer_node_id,
+		       title, save_path, total_bytes, transferred_bytes, chunk_size, bitmap_blob,
+		       transport_mode, status, error_code, error_message, created_at, updated_at
+		FROM transfer_tasks WHERE task_id = ?`, taskID).
+		Scan(&r.TaskID, &r.Direction, &r.ShareID, &r.ShareURL, &r.SourceServerID, &r.PeerNodeID,
+			&r.Title, &r.SavePath, &r.TotalBytes, &r.TransferredBytes, &r.ChunkSize, &r.BitmapBlob,
+			&r.TransportMode, &r.Status, &r.ErrorCode, &r.ErrorMessage, &r.CreatedAt, &r.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (d *DB) FindResumableTransfer(ctx context.Context, shareID, savePath string) (*TransferTaskRecord, error) {
+	var r TransferTaskRecord
+	err := d.sqlDB.QueryRowContext(ctx, `
+		SELECT task_id, direction, share_id, share_url, COALESCE(source_server_id, ''), peer_node_id,
+		       title, save_path, total_bytes, transferred_bytes, chunk_size, bitmap_blob,
+		       transport_mode, status, error_code, error_message, created_at, updated_at
+		FROM transfer_tasks
+		WHERE share_id = ? AND save_path = ? AND status IN ('paused', 'failed')
+		ORDER BY updated_at DESC LIMIT 1`, shareID, savePath).
+		Scan(&r.TaskID, &r.Direction, &r.ShareID, &r.ShareURL, &r.SourceServerID, &r.PeerNodeID,
+			&r.Title, &r.SavePath, &r.TotalBytes, &r.TransferredBytes, &r.ChunkSize, &r.BitmapBlob,
+			&r.TransportMode, &r.Status, &r.ErrorCode, &r.ErrorMessage, &r.CreatedAt, &r.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
 }
 
 func (d *DB) DeleteTransferTask(ctx context.Context, taskID string) error {

@@ -22,6 +22,9 @@ import (
 	"github.com/iGwkang/multi-share/internal/crypto"
 	"github.com/iGwkang/multi-share/internal/server"
 	"github.com/iGwkang/multi-share/internal/server/config"
+	"github.com/iGwkang/multi-share/internal/storage/clientdb"
+	"github.com/iGwkang/multi-share/internal/transport/lan"
+	"github.com/iGwkang/multi-share/internal/transport/transfer"
 	"github.com/iGwkang/multi-share/pkg/protocol"
 	"github.com/iGwkang/multi-share/web"
 	_ "modernc.org/sqlite"
@@ -485,4 +488,283 @@ func TestE2EMShareCoreSubprocessHandshake(t *testing.T) {
 func jsonNumber(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+type mockLANDiscovery struct {
+	peers []lan.PeerEndpoint
+}
+
+func (m *mockLANDiscovery) Browse(ctx context.Context) ([]lan.PeerEndpoint, error) {
+	return m.peers, nil
+}
+
+func TestE2ELANFirstRoutingAndFallback(t *testing.T) {
+	_, srvURL, _ := startTestServer(t, func(c *config.Config) {
+		c.Relay.Enabled = false
+	})
+
+	// 发布端开启真实 LAN TLS 服务
+	pub, err := core.New(core.Options{
+		DataDir:    t.TempDir(),
+		Nickname:   "LAN发布端",
+		DisableLAN: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pub.Close() })
+
+	disc := &mockLANDiscovery{}
+	recv, err := core.New(core.Options{
+		DataDir:      t.TempDir(),
+		Nickname:     "LAN接收端",
+		DisableLAN:   false,
+		LANDiscovery: disc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = recv.Close() })
+
+	sPub := connectClient(t, pub, srvURL, "Main")
+	sRecv := connectClient(t, recv, srvURL, "Main")
+	ctx := context.Background()
+
+	domainPwd := "LanDomainPass#2026"
+	if _, err := pub.JoinDomain(ctx, sPub, "office", domainPwd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recv.JoinDomain(ctx, sRecv, "office", domainPwd); err != nil {
+		t.Fatal(err)
+	}
+
+	// 构造与真实同域匿名 mDNS 一致的 PeerEndpoint 指向发布端本地 LAN TLS 端口
+	origin, _ := crypto.CanonicalServerOrigin(srvURL)
+	ak, _, err := crypto.DeriveDomainKeys(origin, "office", domainPwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonceHex := "0123456789abcdef"
+	disc.peers = []lan.PeerEndpoint{{
+		Mode:     "domain",
+		Host:     "127.0.0.1",
+		Port:     pub.LANPort(),
+		NonceHex: nonceHex,
+		DTags:    []string{crypto.ComputeMDNSDomainTag(ak, nonceHex)},
+	}}
+
+	srcFile := filepath.Join(t.TempDir(), "lan-payload.bin")
+	payload := bytes.Repeat([]byte("LAN-DIRECT-DATA-"), 8192) // 128 KiB
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := pub.PublishShare(ctx, core.PublishOptions{
+		Kind: protocol.KindFile, Paths: []string{srcFile},
+		VisibilityMode: protocol.VisibilitySelectedDomains, Domains: []string{"office"},
+		E2EE: true, TTLPreset: "1d",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 优先命中同域 LAN 直连（且不携带 #k=，自动用域密钥解包 E2EE！）
+	savePath, mode, err := recv.DownloadLink(ctx, core.DownloadLinkOptions{
+		RawURL:    res.URLs[0].ShareBaseURL,
+		OutputDir: t.TempDir(),
+	})
+	if err != nil || mode != "lan" {
+		t.Fatalf("期望命中 LAN 直连，实际 mode=%s err=%v", mode, err)
+	}
+	got, _ := os.ReadFile(savePath)
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("LAN 直连下载内容不一致")
+	}
+
+	// 2. 清空 LAN 发现后自动降级至 WebRTC P2P
+	disc.peers = nil
+	savePath2, mode2, err := recv.DownloadLink(ctx, core.DownloadLinkOptions{
+		RawURL:    res.URLs[0].ShareBaseURL,
+		OutputDir: t.TempDir(),
+	})
+	if err != nil || mode2 != "webrtc" {
+		t.Fatalf("LAN 未命中时期望降级 WebRTC，实际 mode=%s err=%v", mode2, err)
+	}
+	got2, _ := os.ReadFile(savePath2)
+	if !bytes.Equal(got2, payload) {
+		t.Fatalf("降级 WebRTC 下载内容不一致")
+	}
+}
+
+func TestE2EDomainE2EEUnwrapAndGuestVerify(t *testing.T) {
+	_, srvURL, _ := startTestServer(t, func(c *config.Config) {
+		c.Relay.Enabled = true
+	})
+	pub := startTestClient(t, "域E2EE发布", true)
+	member := startTestClient(t, "域成员B", true)
+	guest := startTestClient(t, "访客C", true)
+
+	sPub := connectClient(t, pub, srvURL, "Main")
+	sMem := connectClient(t, member, srvURL, "Main")
+	ctx := context.Background()
+
+	pwd := "VaultSecret#2026"
+	if _, err := pub.JoinDomain(ctx, sPub, "vault", pwd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := member.JoinDomain(ctx, sMem, "vault", pwd); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := pub.PublishShare(ctx, core.PublishOptions{
+		Kind: protocol.KindText, Text: "域内最高机密文本内容", Title: "绝密清单",
+		VisibilityMode: protocol.VisibilitySelectedDomains, Domains: []string{"vault"},
+		E2EE: true, RequireDomainAuth: true, AuthDomainName: "vault", TTLPreset: "1d",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 同域成员通过 DomainView 应自动解包 E2EE 标题
+	time.Sleep(150 * time.Millisecond)
+	dvs := member.ListDomainViews()
+	foundTitle := ""
+	for _, dv := range dvs {
+		for _, sh := range dv.Shares {
+			if sh.ShareID == res.ShareID {
+				foundTitle = sh.Title
+			}
+		}
+	}
+	if foundTitle != "绝密清单" {
+		t.Fatalf("域成员应自动解包还原 E2EE 标题，实际=%q", foundTitle)
+	}
+
+	// 2. 未加域访客仅凭 ShareBaseURL（无 #k=）+ 正确域密码完成 /verify 解包并解密暂存文本
+	insp, _, err := guest.InspectLink(ctx, res.URLs[0].ShareBaseURL, "", "vault", pwd)
+	if err != nil {
+		t.Fatalf("访客域密码校验解包失败: %v", err)
+	}
+	if insp.DecryptedName != "绝密清单" || insp.CachedTextPreview != "域内最高机密文本内容" {
+		t.Fatalf("访客 E2EE 预览解包结果不符: name=%q preview=%q", insp.DecryptedName, insp.CachedTextPreview)
+	}
+
+	// 3. 错误域密码必须拒绝
+	_, _, err = guest.InspectLink(ctx, res.URLs[0].ShareBaseURL, "", "vault", "WrongPwd")
+	expectProtoErr(t, err, protocol.ErrDomainInvalidPassword)
+}
+
+func TestE2ESourceModifiedShareUpdateAndBreakpointResume(t *testing.T) {
+	_, srvURL, _ := startTestServer(t, func(c *config.Config) {
+		c.Relay.Enabled = true
+	})
+	pub := startTestClient(t, "发布端", true)
+	recv := startTestClient(t, "接收端", true)
+	sPub := connectClient(t, pub, srvURL, "Main")
+	connectClient(t, recv, srvURL, "Main")
+	ctx := context.Background()
+
+	if _, err := pub.JoinDomain(ctx, sPub, "open", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 准备 200 KiB 文件（4 个 64KiB 分片）
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "big.bin")
+	payload := bytes.Repeat([]byte("RESUME-BLOCK-DATA-0123456789ABCD"), 6400) // 204,800 B
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := pub.PublishShare(ctx, core.PublishOptions{
+		Kind: protocol.KindFile, Paths: []string{srcFile}, Title: "原始标题",
+		VisibilityMode: protocol.VisibilitySelectedDomains, Domains: []string{"open"},
+		TTLPreset: "1d",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 断点续传：预先写入前 2 个分片到 .part 与 transfer_tasks 位图，验证自动续传剩余分片并校验通过
+	outDir := t.TempDir()
+	savePath := filepath.Join(outDir, "big.bin")
+	partPath := savePath + ".part"
+	cs := uint32(protocol.WebRTCChunkSize)
+	totalChunks := uint32((int64(len(payload)) + int64(cs) - 1) / int64(cs))
+	bm := transfer.NewBitmap(totalChunks)
+	transfer.SetBit(bm, 0)
+	transfer.SetBit(bm, 1)
+	if err := os.WriteFile(partPath, payload[:2*int(cs)], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nowMs := time.Now().UnixMilli()
+	if err := recv.DB().SaveTransferTask(ctx, &clientdb.TransferTaskRecord{
+		TaskID:           "resume-task-1",
+		Direction:        "download",
+		ShareID:          res.ShareID,
+		ShareURL:         res.URLs[0].ShareURL,
+		Title:            "big.bin",
+		SavePath:         savePath,
+		TotalBytes:       int64(len(payload)),
+		TransferredBytes: int64(2 * cs),
+		ChunkSize:        int(cs),
+		BitmapBlob:       bm,
+		Status:           "paused",
+		CreatedAt:        nowMs,
+		UpdatedAt:        nowMs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotPath, mode, err := recv.DownloadLink(ctx, core.DownloadLinkOptions{
+		RawURL:    res.URLs[0].ShareURL,
+		OutputDir: outDir,
+	})
+	if err != nil || mode != "relay" || gotPath != savePath {
+		t.Fatalf("断点续传失败: path=%s mode=%s err=%v", gotPath, mode, err)
+	}
+	gotBytes, _ := os.ReadFile(savePath)
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("断点续传合并后字节不一致")
+	}
+	taskAfter, _ := recv.DB().GetTransferTask(ctx, "resume-task-1")
+	if taskAfter == nil || taskAfter.Status != "completed" {
+		t.Fatalf("续传任务应复用原 TaskID 并标记 completed，实际: %+v", taskAfter)
+	}
+
+	// 2. 源文件变更检测（source_modified）与重绑恢复
+	modifiedPayload := append(payload, []byte("APPENDED")...)
+	if err := os.WriteFile(srcFile, modifiedPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pub.RefreshShareSources(ctx)
+	localRec, _ := pub.DB().GetLocalShare(ctx, res.ShareID)
+	if localRec == nil || localRec.Status != "source_modified" {
+		t.Fatalf("期望检测为 source_modified，实际: %+v", localRec)
+	}
+	if err := pub.RebindShareSource(ctx, res.ShareID, []string{srcFile}); err != nil {
+		t.Fatalf("重绑源文件失败: %v", err)
+	}
+	localRec2, _ := pub.DB().GetLocalShare(ctx, res.ShareID)
+	if localRec2 == nil || localRec2.Status != "active" {
+		t.Fatalf("重绑后应恢复 active，实际: %+v", localRec2)
+	}
+
+	// 3. UpdateShare 更新标题与可见范围
+	if err := pub.UpdateShare(ctx, core.UpdateShareOptions{
+		ShareID:        res.ShareID,
+		Title:          "更新后的标题",
+		VisibilityMode: protocol.VisibilityLinkOnly,
+	}); err != nil {
+		t.Fatalf("UpdateShare 失败: %v", err)
+	}
+	inspUpdated, _, err := recv.InspectLink(ctx, res.URLs[0].ShareBaseURL, "", "", "")
+	if err != nil || inspUpdated.DecryptedName != "更新后的标题" {
+		t.Fatalf("UpdateShare 后远端标题未更新: %+v err=%v", inspUpdated, err)
+	}
 }

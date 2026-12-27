@@ -41,6 +41,7 @@ class _PublishDialogState extends State<PublishDialog> {
 
   bool _e2ee = false;
   bool _requireDomainAuth = false;
+  String _authDomainName = '';
   bool _publicProfile = false;
   bool _submitting = false;
   String? _errorText;
@@ -88,8 +89,13 @@ class _PublishDialogState extends State<PublishDialog> {
   bool get _publicProfileBlocked =>
       _visibilityMode == 'link_only' || _e2ee || _requireDomainAuth || _hasPasswordDomain;
 
+  List<String> get _passwordDomainNames =>
+      _effectiveDomains.where((d) => d.hasPassword).map((d) => d.domainName).toSet().toList();
+
   Future<void> _pickFiles() async {
-    final files = await FilePicker.pickFiles(dialogTitle: '选择要分享的文件');
+    final files = await FilePicker.pickFiles(
+      dialogTitle: '选择要分享的文件（支持多选）',
+    );
     if (files.isEmpty) return;
     final paths = files.map((f) => f.path).whereType<String>().toList();
     if (paths.isEmpty) return;
@@ -128,6 +134,10 @@ class _PublishDialogState extends State<PublishDialog> {
     }
     if (_visibilityMode == 'link_only' && _requireDomainAuth) {
       _requireDomainAuth = false;
+      _authDomainName = '';
+    }
+    if (_authDomainName.isNotEmpty && !_passwordDomainNames.contains(_authDomainName)) {
+      _authDomainName = '';
     }
   }
 
@@ -171,6 +181,7 @@ class _PublishDialogState extends State<PublishDialog> {
         e2ee: _e2ee,
         passcode: _passcodeCtrl.text.trim(),
         requireDomainAuth: _requireDomainAuth,
+        authDomainName: _requireDomainAuth ? _authDomainName : '',
         maxDownloads: maxDl,
         publicProfileVisible: _publicProfile,
       );
@@ -403,6 +414,25 @@ class _PublishDialogState extends State<PublishDialog> {
                         });
                       },
               ),
+              if (_requireDomainAuth && _passwordDomainNames.isNotEmpty) ...[
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: DropdownButtonFormField<String>(
+                    initialValue: _authDomainName,
+                    decoration: const InputDecoration(
+                      labelText: '限定校验域（可选）',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    items: [
+                      const DropdownMenuItem(value: '', child: Text('任一已绑定加密域均可')),
+                      for (final dn in _passwordDomainNames)
+                        DropdownMenuItem(value: dn, child: Text('仅限域：$dn')),
+                    ],
+                    onChanged: (v) => setState(() => _authDomainName = v ?? ''),
+                  ),
+                ),
+              ],
               Row(
                 children: [
                   Expanded(

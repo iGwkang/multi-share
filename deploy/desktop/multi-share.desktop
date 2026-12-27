@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=multi-share
+Comment=跨平台局域网与公网文件与文本分享客户端
+Exec=multi_share_gui %u
+Icon=multi-share
+Terminal=false
+Type=Application
+Categories=Network;FileTransfer;Utility;
+MimeType=x-scheme-handler/multishare;
+StartupNotify=true

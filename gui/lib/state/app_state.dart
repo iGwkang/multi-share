@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -21,6 +22,9 @@ class AppState extends ChangeNotifier {
   List<DomainView> domains = [];
   List<LocalShare> shares = [];
   List<TransferTask> transfers = [];
+  List<LanPeer> lanPeers = [];
+  int lanPort = 0;
+  Set<String> iosStaleShareIds = {};
   String defaultDownloadDir = '';
   bool wakelockEnabled = false;
   Uri? pendingDeepLink;
@@ -43,6 +47,9 @@ class AppState extends ChangeNotifier {
       final hs = await bridge.start();
       api = LocalApiClient(port: hs.port, token: hs.token);
       await refreshAll();
+      if (platform.isIOS) {
+        await verifyIOSBookmarks();
+      }
       _startEventStream();
     } catch (e) {
       initError = e.toString();
@@ -105,6 +112,71 @@ class AppState extends ChangeNotifier {
       }
       notifyListeners();
     } catch (_) {}
+  }
+
+  Future<void> refreshLanPeers() async {
+    final client = api;
+    if (client == null) return;
+    try {
+      final res = await client.listLanPeers();
+      lanPort = res.lanPort;
+      lanPeers = res.peers;
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<File> _iosBookmarkFile() async {
+    final dir = await getApplicationSupportDirectory();
+    return File('${dir.path}${Platform.pathSeparator}ios_bookmarks.json');
+  }
+
+  Future<Map<String, List<String>>> _loadIOSBookmarks() async {
+    try {
+      final f = await _iosBookmarkFile();
+      if (!await f.exists()) return {};
+      final raw = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+      return raw.map((k, v) => MapEntry(k, (v as List).cast<String>()));
+    } catch (_) {
+      return {};
+    }
+  }
+
+  /// iOS 端持久化已选文件的 Security-Scoped Bookmarks，重启后自动校验失效状态。
+  Future<void> persistIOSBookmarksForShare(String shareId, List<String> paths) async {
+    if (!platform.isIOS || paths.isEmpty) return;
+    final bookmarks = <String>[];
+    for (final p in paths) {
+      final bm = await platform.saveIOSSecurityBookmark(p);
+      if (bm != null && bm.isNotEmpty) {
+        bookmarks.add(bm);
+      }
+    }
+    if (bookmarks.isEmpty) return;
+    final store = await _loadIOSBookmarks();
+    store[shareId] = bookmarks;
+    try {
+      final f = await _iosBookmarkFile();
+      await f.writeAsString(jsonEncode(store));
+      iosStaleShareIds.remove(shareId);
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> verifyIOSBookmarks() async {
+    if (!platform.isIOS) return;
+    final store = await _loadIOSBookmarks();
+    final stale = <String>{};
+    for (final entry in store.entries) {
+      for (final bm in entry.value) {
+        final res = await platform.resolveIOSSecurityBookmark(bm);
+        if (res == null || res.stale) {
+          stale.add(entry.key);
+          break;
+        }
+      }
+    }
+    iosStaleShareIds = stale;
+    notifyListeners();
   }
 
   void setDefaultDownloadDir(String dir) {

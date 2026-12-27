@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -333,6 +334,7 @@ func MissingRanges(bm []byte, totalChunks uint32) []protocol.ChunkRange {
 
 // DownloadOptions 定义接收端下载与断点续传参数。
 type DownloadOptions struct {
+	Ctx          context.Context
 	ShareID      string
 	TransferID   string
 	FileIndex    uint32
@@ -347,10 +349,43 @@ type DownloadOptions struct {
 	ZipMode      bool
 }
 
-// DownloadViaFrameConn 从任意 FrameConn 下载文件或流式 ZIP，支持断点续传与 SHA-256 校验。
+// CompletedBytes 根据已完成分片位图计算已落盘字节数（用于断点续传进度展示）。
+func CompletedBytes(bm []byte, totalSize int64, chunkSize uint32) int64 {
+	if len(bm) == 0 || totalSize <= 0 || chunkSize == 0 {
+		return 0
+	}
+	cs := int64(chunkSize)
+	totalChunks := uint32((totalSize + cs - 1) / cs)
+	var sum int64
+	for i := uint32(0); i < totalChunks; i++ {
+		if HasBit(bm, i) {
+			off := int64(i) * cs
+			rem := totalSize - off
+			if rem > cs {
+				sum += cs
+			} else if rem > 0 {
+				sum += rem
+			}
+		}
+	}
+	return sum
+}
+
+// DownloadViaFrameConn 从任意 FrameConn 下载文件或流式 ZIP，支持断点续传、取消暂停与 SHA-256 校验。
 func DownloadViaFrameConn(fc webrtc.FrameConn, opts DownloadOptions) ([]byte, error) {
 	if opts.ChunkSize == 0 {
 		opts.ChunkSize = protocol.WebRTCChunkSize
+	}
+	if opts.Ctx != nil {
+		stopCancel := make(chan struct{})
+		defer close(stopCancel)
+		go func() {
+			select {
+			case <-opts.Ctx.Done():
+				_ = fc.Close()
+			case <-stopCancel:
+			}
+		}()
 	}
 	if err := os.MkdirAll(filepath.Dir(opts.SavePath), 0o755); err != nil {
 		return nil, err
@@ -434,10 +469,16 @@ func DownloadViaFrameConn(fc webrtc.FrameConn, opts DownloadOptions) ([]byte, er
 	if !opts.ZipMode && opts.TotalSize > 0 {
 		totalChunks = uint32((opts.TotalSize + int64(opts.ChunkSize) - 1) / int64(opts.ChunkSize))
 	}
-	var transferred int64
+	transferred := int64(0)
+	if !opts.ZipMode && len(bm) > 0 {
+		transferred = CompletedBytes(bm, opts.TotalSize, opts.ChunkSize)
+	}
 	for {
 		fr, err := fc.RecvFrame()
 		if err != nil {
+			if opts.Ctx != nil && opts.Ctx.Err() != nil {
+				return bm, opts.Ctx.Err()
+			}
 			return bm, err
 		}
 		switch fr.MsgType {
