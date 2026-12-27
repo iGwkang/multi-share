@@ -252,9 +252,14 @@ jobs:
 
           (cd gui && flutter pub get && flutter build ios --release --no-codesign)
 
-          # 校验 MshareCore（Go 核心与 localrpc）已静态链接进 Runner 可执行文件
+          # 校验 MshareCore（Go 核心与 localrpc）已静态链接进 Runner 可执行文件（写入临时文件避免 pipefail + grep -q 触发 SIGPIPE）
           RUNNER_BIN="gui/build/ios/iphoneos/Runner.app/Runner"
-          (nm "$RUNNER_BIN" 2>/dev/null | grep -q "MsharemobileStart" || strings "$RUNNER_BIN" | grep -q "internal/localrpc") || (echo "错误: MshareCore 未成功链接进 Runner" && exit 1)
+          strings "$RUNNER_BIN" > "${RUNNER_TEMP}/runner_strings.txt"
+          if ! grep -q "internal/localrpc" "${RUNNER_TEMP}/runner_strings.txt"; then
+            echo "错误: MshareCore 未成功链接进 Runner"
+            exit 1
+          fi
+          rm -f "${RUNNER_TEMP}/runner_strings.txt"
 
           # 打包未签名 IPA（可使用 AltStore / Sideloadly / SideStore 等自签侧载安装）
           IPA_STAGE="$(mktemp -d)"
