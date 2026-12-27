@@ -6,7 +6,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/mshare-server ./cmd/mshare-server
 
-FROM alpine:3.21
+FROM alpine:3.25
 RUN adduser -D -H -s /sbin/nologin mshare && mkdir -p /data && chown mshare:mshare /data
 COPY --from=builder /out/mshare-server /usr/local/bin/mshare-server
 COPY deploy/config.example.yaml /etc/multi-share/config.yaml
