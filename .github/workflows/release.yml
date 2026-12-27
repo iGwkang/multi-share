@@ -93,6 +93,7 @@ jobs:
           java-version: '17'
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.47.1'
           channel: stable
           cache: true
       - name: 安装 gomobile 并构建 msharecore.aar
@@ -128,6 +129,7 @@ jobs:
           cache: true
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.47.1'
           channel: stable
           cache: true
       - name: 安装 Linux 桌面构建依赖
@@ -174,6 +176,7 @@ jobs:
           cache: true
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.47.1'
           channel: stable
           cache: true
       - name: 构建 MshareCore.xcframework 并验证 iOS 构建
