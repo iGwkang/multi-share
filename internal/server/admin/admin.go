@@ -140,15 +140,20 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 	stats, _ := h.db.GetStats(r.Context())
+	if stats == nil {
+		stats = &serverdb.ServerStats{}
+	}
 	rc := h.cfg.SnapshotRelay()
 	tc := h.cfg.SnapshotTextCache()
 	rs := h.relay.Stats()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"online_nodes": len(h.hub.OnlineNodes()),
-		"db":           stats,
-		"relay":        rc,
-		"relay_stats":  rs,
-		"text_cache":   tc,
+		"online_nodes":               len(h.hub.OnlineNodes()),
+		"db":                         stats,
+		"relay":                      rc,
+		"relay_stats":                rs,
+		"text_cache":                 tc,
+		"stun_enabled":               h.cfg.STUN.Enabled,
+		"domain_allow_public_create": h.cfg.Domain.AllowPublicCreate,
 	})
 }
 
@@ -218,7 +223,7 @@ func (h *Handler) handlePatchRelay(w http.ResponseWriter, r *http.Request) {
 		b, _ := json.Marshal(rc.PerConnBps)
 		_ = h.db.SetSetting(r.Context(), "relay.per_conn_bps", string(b), now)
 	}
-	if req.MaxConcurrentSessions != nil && *req.MaxConcurrentSessions > 0 {
+	if req.MaxConcurrentSessions != nil && *req.MaxConcurrentSessions >= 0 {
 		rc.MaxConcurrentSessions = *req.MaxConcurrentSessions
 		b, _ := json.Marshal(rc.MaxConcurrentSessions)
 		_ = h.db.SetSetting(r.Context(), "relay.max_concurrent_sessions", string(b), now)

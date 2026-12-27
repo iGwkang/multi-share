@@ -1,0 +1,12 @@
+# 本地 `wrangler dev` 敏感环境变量示例（复制为 .dev.vars 后填写，切勿提交 .dev.vars）
+# 生产环境请使用 `npx wrangler secret put <KEY>` 注入
+
+# 可选：服务端接入密钥（客户端连接控制面 WS 时需携带 X-Server-Token）
+# MSHARE_SERVER_TOKEN=
+
+# 可选：启用管理后台（需同时将 wrangler.jsonc 中 MSHARE_ADMIN_ENABLED 设为 "true" 或在此覆盖）
+# MSHARE_ADMIN_ENABLED=true
+# 推荐使用 `npm run hash-password` 生成的 PBKDF2-SHA256 PHC 哈希
+# MSHARE_ADMIN_PASSWORD_HASH=
+# 或直接配置明文管理口令（与 Go 版 MSHARE_ADMIN_PASSWORD 保持一致）
+# MSHARE_ADMIN_PASSWORD=

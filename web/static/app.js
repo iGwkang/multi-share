@@ -79,19 +79,42 @@
     return swRegPromise;
   }
 
+  function createDownloadCancelledError() {
+    const err = new Error('用户取消了保存对话框');
+    err.code = 'DOWNLOAD_CANCELLED';
+    return err;
+  }
+
+  function isDownloadCancelledError(err) {
+    return Boolean(err && err.code === 'DOWNLOAD_CANCELLED');
+  }
+
   // 三级浏览器写入降级：File System Access API -> Service Worker ReadableStream -> Blob
   async function createStreamSink(filename, totalSize, statusEl) {
     if (window.showSaveFilePicker) {
+      let handle = null;
       try {
-        const handle = await window.showSaveFilePicker({ suggestedName: filename });
-        const writable = await handle.createWritable();
-        return {
-          mode: 'fs-access',
-          write: (chunk) => writable.write(chunk),
-          close: () => writable.close(),
-          abort: () => writable.abort().catch(() => {}),
-        };
-      } catch (_) {}
+        handle = await window.showSaveFilePicker({ suggestedName: filename });
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw createDownloadCancelledError();
+        }
+      }
+      if (handle) {
+        try {
+          const writable = await handle.createWritable();
+          return {
+            mode: 'fs-access',
+            write: (chunk) => writable.write(chunk),
+            close: () => writable.close(),
+            abort: () => writable.abort().catch(() => {}),
+          };
+        } catch (err) {
+          if (err && (err.name === 'AbortError' || err.name === 'NotAllowedError')) {
+            throw createDownloadCancelledError();
+          }
+        }
+      }
     }
 
     const reg = await ensureSW();
@@ -169,7 +192,9 @@
       `;
     }).join('');
     return `
-      <table><thead><tr><th>目录 / 文件</th><th>大小</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="table-wrap">
+        <table><thead><tr><th>目录 / 文件</th><th>大小</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>
+      </div>
       ${entries.length > 1 ? '<div class="actions"><button id="btn-dl-zip">打包下载全部 (ZIP)</button></div>' : ''}
     `;
   }
@@ -209,7 +234,9 @@
     root.innerHTML = `
       <h2>${esc(p.nickname)} 的公开分享</h2>
       <p style="color:var(--muted);font-size:12px;">仅展示明确公开、未加密、非单独分享且未绑定有密码域的活跃条目。</p>
-      <table><thead><tr><th>标题</th><th>类型</th><th>大小</th><th>访问</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="table-wrap">
+        <table><thead><tr><th>标题</th><th>类型</th><th>大小</th><th>访问</th></tr></thead><tbody>${rows}</tbody></table>
+      </div>
     `;
   }
 
@@ -379,7 +406,10 @@
 
     const expStr = meta.expires_at ? new Date(meta.expires_at).toLocaleString() : '永不过期';
     root.innerHTML = `
-      <h2>${esc(displayTitle)} ${meta.e2ee_enabled ? '<span class="badge ok">E2EE</span>' : ''}</h2>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;">
+        <h2 style="margin:0;">${esc(displayTitle)}</h2>
+        ${meta.e2ee_enabled ? '<span class="badge e2ee no-dot">E2EE 端到端加密</span>' : ''}
+      </div>
       <div class="meta">
         <span>发布者：${esc(meta.publisher_nickname || '-')}</span>
         <span>类型：${esc(meta.kind)}</span>
@@ -411,7 +441,14 @@
           </div>
         `;
         document.getElementById('cached-text').textContent = txt;
-        document.getElementById('btn-copy-text').onclick = () => navigator.clipboard.writeText(txt);
+        const copyBtn = document.getElementById('btn-copy-text');
+        copyBtn.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(txt);
+            copyBtn.textContent = '已复制';
+            setTimeout(() => { copyBtn.textContent = '复制文本'; }, 1400);
+          } catch (_) {}
+        };
         document.getElementById('btn-save-text').onclick = () => saveBlob(new Blob([txt], { type: 'text/plain;charset=utf-8' }), displayTitle + '.txt');
         return;
       }
@@ -520,7 +557,16 @@
     const entry = (manifest.entries || []).find((e) => e.index === fileIdx) || { path: meta.title || 'download.bin', size: meta.total_size };
     const filename = zipMode ? ((manifest.title || meta.title || 'archive') + '.zip') : entry.path.split(/[\\/]/).pop();
 
-    const sink = await createStreamSink(filename, zipMode ? 0 : entry.size, statusEl);
+    if (window.showSaveFilePicker) {
+      statusEl.innerHTML = `<div class="alert info">已建立 <strong>${esc(linkLabel)}</strong>，请在弹窗中选择保存位置…</div>`;
+    }
+    let sink;
+    try {
+      sink = await createStreamSink(filename, zipMode ? 0 : entry.size, statusEl);
+    } catch (err) {
+      closeFn();
+      throw err;
+    }
     statusEl.innerHTML = `<div class="alert info">正在通过 <strong>${esc(linkLabel)}</strong>（写入：${esc(sink.mode)}）传输… <span id="dl-pct">0%</span><div class="progress"><div id="dl-bar"></div></div></div>`;
     const pctEl = document.getElementById('dl-pct');
     const barEl = document.getElementById('dl-bar');
@@ -592,7 +638,11 @@
           }
         });
       });
-      sendBytes(encodeFrame(MSG_META_REQ, 1, 0, 0, 0, new TextEncoder().encode(JSON.stringify({ share_id: meta.share_id }))));
+      try {
+        sendBytes(encodeFrame(MSG_META_REQ, 1, 0, 0, 0, new TextEncoder().encode(JSON.stringify({ share_id: meta.share_id }))));
+      } catch (err) {
+        failOnce(err);
+      }
     });
   }
 
@@ -601,14 +651,23 @@
     statusEl.innerHTML = `<div class="alert info">正在尝试 P2P 直连…（最长 12s）</div>`;
     try {
       const rtc = await tryWebRTC(token, meta);
+      const closeRTC = () => {
+        try { rtc.dc.close(); } catch (_) {}
+        try { rtc.pc.close(); } catch (_) {}
+        try { rtc.ws.close(); } catch (_) {}
+      };
       await receiveViaFrames(
         (b) => rtc.dc.send(b),
         (fn) => { rtc.dc.onmessage = (ev) => fn(ev.data); },
-        () => { rtc.dc.close(); rtc.pc.close(); rtc.ws.close(); },
+        closeRTC,
         meta, manifest, fileIdx || 0, zipMode, statusEl, 'WebRTC P2P 直连',
       );
       return;
-    } catch (_) {
+    } catch (err) {
+      if (isDownloadCancelledError(err)) {
+        statusEl.innerHTML = `<div class="alert info">已取消下载</div>`;
+        return;
+      }
       // P2P 失败，按服务端转发策略降级
     }
 
@@ -632,33 +691,46 @@
       statusEl.appendChild(renderRelayDisabledCard(sr.data?.error?.message));
       return;
     }
-    const ws = new WebSocket(`${wsBaseURL()}${sr.data.ws_path}`);
-    ws.binaryType = 'arraybuffer';
-    let onMsg = null;
-    const earlyFrames = [];
-    await new Promise((resolve, reject) => {
-      ws.onopen = () => ws.send(JSON.stringify({ type: 'relay.auth', ticket: sr.data.receiver_ticket }));
-      ws.onmessage = (ev) => {
-        if (typeof ev.data === 'string') {
-          const ctrl = JSON.parse(ev.data);
-          if (ctrl.ok) resolve();
-          else reject(new Error(ctrl.error?.message || '中转鉴权失败'));
-          return;
-        }
-        if (onMsg) onMsg(ev.data);
-        else earlyFrames.push(ev.data);
-      };
-      ws.onerror = () => reject(new Error('中转连接失败'));
-    });
-    await receiveViaFrames(
-      (b) => ws.send(b),
-      (fn) => {
-        onMsg = fn;
-        while (earlyFrames.length > 0) fn(earlyFrames.shift());
-      },
-      () => ws.close(),
-      meta, manifest, fileIdx || 0, zipMode, statusEl, '服务端 E2EE 中转',
-    );
+    let ws = null;
+    const closeWS = () => {
+      try { if (ws) ws.close(); } catch (_) {}
+    };
+    try {
+      ws = new WebSocket(`${wsBaseURL()}${sr.data.ws_path}`);
+      ws.binaryType = 'arraybuffer';
+      let onMsg = null;
+      const earlyFrames = [];
+      await new Promise((resolve, reject) => {
+        ws.onopen = () => ws.send(JSON.stringify({ type: 'relay.auth', ticket: sr.data.receiver_ticket }));
+        ws.onmessage = (ev) => {
+          if (typeof ev.data === 'string') {
+            const ctrl = JSON.parse(ev.data);
+            if (ctrl.ok) resolve();
+            else reject(new Error(ctrl.error?.message || '中转鉴权失败'));
+            return;
+          }
+          if (onMsg) onMsg(ev.data);
+          else earlyFrames.push(ev.data);
+        };
+        ws.onerror = () => reject(new Error('中转连接失败'));
+      });
+      await receiveViaFrames(
+        (b) => ws.send(b),
+        (fn) => {
+          onMsg = fn;
+          while (earlyFrames.length > 0) fn(earlyFrames.shift());
+        },
+        closeWS,
+        meta, manifest, fileIdx || 0, zipMode, statusEl, '服务端 E2EE 中转',
+      );
+    } catch (err) {
+      closeWS();
+      if (isDownloadCancelledError(err)) {
+        statusEl.innerHTML = `<div class="alert info">已取消下载</div>`;
+        return;
+      }
+      statusEl.innerHTML = `<div class="alert error">中转下载失败：${esc(err.message || String(err))}</div>`;
+    }
   }
 
   async function init() {

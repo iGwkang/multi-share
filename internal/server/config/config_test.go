@@ -13,6 +13,12 @@ func TestDefaultSecurityAndProxyHeaders(t *testing.T) {
 	if cfg.Relay.Enabled {
 		t.Fatalf("安全默认项 relay.enabled 必须为 false")
 	}
+	if cfg.Domain.IdleTTLDays != 7 {
+		t.Fatalf("默认 domain.idle_ttl_days 必须为 7，实际: %d", cfg.Domain.IdleTTLDays)
+	}
+	if cfg.Share.TombstoneTTLDays != 7 {
+		t.Fatalf("默认 share.tombstone_ttl_days 必须为 7，实际: %d", cfg.Share.TombstoneTTLDays)
+	}
 
 	// 默认情况下伪造 X-Forwarded-For 必须被忽略
 	req := httptest.NewRequest("GET", "http://example.com/", nil)

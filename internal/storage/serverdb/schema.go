@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS domains (
     password_hash  TEXT NOT NULL DEFAULT '',
     created_at     INTEGER NOT NULL,
     last_active_at INTEGER NOT NULL,
-    idle_ttl_days  INTEGER NOT NULL DEFAULT 30
+    idle_ttl_days  INTEGER NOT NULL DEFAULT 7
 );
 
 CREATE INDEX IF NOT EXISTS idx_domains_last_active ON domains(last_active_at);

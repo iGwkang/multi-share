@@ -68,17 +68,17 @@ type ShareConfig struct {
 }
 
 type TextCacheConfig struct {
-	Enabled         bool  `yaml:"enabled"`
-	MaxBytes        int64 `yaml:"max_bytes"`
-	TotalQuotaBytes int64 `yaml:"total_quota_bytes"`
+	Enabled         bool  `yaml:"enabled" json:"enabled"`
+	MaxBytes        int64 `yaml:"max_bytes" json:"max_bytes"`
+	TotalQuotaBytes int64 `yaml:"total_quota_bytes" json:"total_quota_bytes"`
 }
 
 type RelayConfig struct {
-	Enabled               bool  `yaml:"enabled"`
-	MaxFileBytes          int64 `yaml:"max_file_bytes"`
-	RateLimitBps          int64 `yaml:"rate_limit_bps"`
-	PerConnBps            int64 `yaml:"per_conn_bps"`
-	MaxConcurrentSessions int   `yaml:"max_concurrent_sessions"`
+	Enabled               bool  `yaml:"enabled" json:"enabled"`
+	MaxFileBytes          int64 `yaml:"max_file_bytes" json:"max_file_bytes"`
+	RateLimitBps          int64 `yaml:"rate_limit_bps" json:"rate_limit_bps"`
+	PerConnBps            int64 `yaml:"per_conn_bps" json:"per_conn_bps"`
+	MaxConcurrentSessions int   `yaml:"max_concurrent_sessions" json:"max_concurrent_sessions"`
 }
 
 type STUNConfig struct {
@@ -121,11 +121,11 @@ func DefaultConfig() *Config {
 		Domain: DomainConfig{
 			AllowPublicCreate: true,
 			Whitelist:         []string{},
-			IdleTTLDays:       30,
+			IdleTTLDays:       7,
 			MaxPeersPerDomain: 200,
 		},
 		Share: ShareConfig{
-			TombstoneTTLDays: 30,
+			TombstoneTTLDays: 7,
 		},
 		TextCache: TextCacheConfig{
 			Enabled:         true,

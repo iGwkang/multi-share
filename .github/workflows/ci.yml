@@ -44,6 +44,23 @@ jobs:
           node-version: '22'
       - run: node --test web/crypto_vectors.test.mjs
 
+  workers-server-test:
+    name: Cloudflare Workers 服务端校验、双端一致性与打包干跑
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: workers-server
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: workers-server/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run deploy:dry-run
+
   flutter-test:
     name: Flutter 静态分析与跨端测试
     runs-on: ubuntu-22.04

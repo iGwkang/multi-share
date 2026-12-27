@@ -186,12 +186,12 @@ multi-share/
    - 扫描 `status = 'active'` 且满足 `expires_at <= now` 或 `download_count >= max_downloads` 的条目。
    - 物理删除 `cached_texts` 对应记录（立即释放文本配额），吊销与该 `share_token` 绑定的全部 `access_ticket`。
    - 向绑定域内的在线节点推送 `share.expired`。
-   - 若 `share.tombstone_ttl_days > 0`（默认 `30` 天）：将 `shares.status` 置为 `'expired'`、`text_cached = 0`、`expired_at = now`、`updated_at = now`，保留 `shares` 与 `share_domains` 墓碑行（其中 `wrapped_key` 在墓碑期内可保留或清空，建议保留以支撑原地续期后免重传）。
+   - 若 `share.tombstone_ttl_days > 0`（默认 `7` 天）：将 `shares.status` 置为 `'expired'`、`text_cached = 0`、`expired_at = now`、`updated_at = now`，保留 `shares` 与 `share_domains` 墓碑行（其中 `wrapped_key` 在墓碑期内可保留或清空，建议保留以支撑原地续期后免重传）。
    - 若 `share.tombstone_ttl_days == 0`：直接物理删除 `shares` 行（级联清理 `share_domains`）。
 2. **阶段 B（墓碑到期物理清理）**：
    - 扫描 `status = 'expired'` 且 `expired_at + tombstone_ttl_days <= now` 的墓碑行，物理删除 `shares`（级联清理 `share_domains`）。
 3. **长期无人活跃域回收**：
-   - 对于当前无任何在线节点的域，若 `idle_ttl_days > 0`（默认 `30` 天）且 `last_active_at + idle_ttl_days <= now`，回收该域及其密码校验值（后续首个加入者可重新建域并设定密码）；`idle_ttl_days == 0` 表示永不回收。
+   - 对于当前无任何在线节点的域，若 `idle_ttl_days > 0`（默认 `7` 天）且 `last_active_at + idle_ttl_days <= now`，回收该域及其密码校验值（后续首个加入者可重新建域并设定密码）；`idle_ttl_days == 0` 表示永不回收。
 
 **生命周期语义总结**：
 - 墓碑保留期内：访客打开链接返回 `ERR_SHARE_EXPIRED`（若因下载次数耗尽则由客户端/服务端提示 `ERR_DOWNLOAD_LIMIT_REACHED`）；发布端调用 `share.renew` 可**原地复活并保持原 `share_token` 不变**。
@@ -295,7 +295,7 @@ CREATE TABLE IF NOT EXISTS domains (
     password_hash  TEXT NOT NULL DEFAULT '',      -- PHC 格式 Argon2id(domain_auth_key, 16B random_salt)；无密域为空
     created_at     INTEGER NOT NULL,
     last_active_at INTEGER NOT NULL,              -- 任一成员加入/断开/发布或更新时刷新
-    idle_ttl_days  INTEGER NOT NULL DEFAULT 30    -- 0=永不自动回收；默认沿用服务端配置
+    idle_ttl_days  INTEGER NOT NULL DEFAULT 7    -- 0=永不自动回收；默认沿用服务端配置
 );
 
 CREATE INDEX IF NOT EXISTS idx_domains_last_active ON domains(last_active_at);
@@ -531,13 +531,13 @@ domain:
   # 域名白名单（非空时仅允许加入列表内域名）
   whitelist: []
   # 长期无人活跃域自动回收天数；0 表示永不回收
-  idle_ttl_days: 30
+  idle_ttl_days: 7
   # 单域最大同时在线节点数（防滥用）
   max_peers_per_domain: 200
 
 share:
   # 分享过期或下载次数耗尽后，保留墓碑元数据行以支持原地续期的天数；0 表示立即物理删除
-  tombstone_ttl_days: 30
+  tombstone_ttl_days: 7
 
 text_cache:
   # 是否允许服务端在过期时间内暂存纯文本（保证发布端离线可读）

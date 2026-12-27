@@ -4,104 +4,278 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>multi-share 管理后台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="alternate icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <div class="container">
-    <div class="brand">
-      <h1>multi-share 管理后台</h1>
-      <button id="btn-logout" class="secondary hidden">退出登录</button>
-    </div>
-
-    <div id="login-card" class="card hidden">
-      <h2>管理员登录</h2>
-      <label for="admin-pwd">管理员口令</label>
-      <input id="admin-pwd" type="password" placeholder="请输入管理口令" />
-      <div class="actions">
-        <button id="btn-login">登录</button>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-link">
+        <img src="/static/icon.svg" alt="multi-share" class="brand-icon" />
+        <div class="brand-title-group">
+          <h1 class="brand-title">multi-share 管理后台</h1>
+          <span id="server-version-pill" class="brand-sub hidden">v-</span>
+        </div>
       </div>
-      <div id="login-err" class="alert error hidden"></div>
+      <div class="topbar-actions">
+        <div id="sync-bar" class="sync-meta hidden">
+          <span id="live-dot" class="live-dot" aria-hidden="true"></span>
+          <span id="last-updated">已同步</span>
+          <button id="btn-auto-refresh" type="button" class="ghost sm" title="切换自动轮询">自动刷新：开</button>
+          <button id="btn-refresh" type="button" class="secondary sm" title="立即刷新数据">刷新</button>
+        </div>
+        <button id="btn-logout" type="button" class="secondary sm hidden">退出登录</button>
+      </div>
     </div>
+  </header>
 
-    <div id="panel" class="hidden">
-      <div class="card">
+  <main class="container admin-shell">
+    <!-- 管理员登录视图 -->
+    <section id="login-wrap" class="login-wrap hidden">
+      <div id="login-card" class="card login-card">
+        <div class="login-brand">
+          <img src="/static/icon.svg" alt="multi-share" />
+          <h2>管理员登录</h2>
+          <p class="card-desc">输入部署配置中的管理口令以进入节点状态与热配置面板</p>
+        </div>
+        <form id="login-form">
+          <label for="admin-pwd">管理员口令</label>
+          <div class="password-wrap">
+            <input id="admin-pwd" type="password" autocomplete="current-password" placeholder="请输入管理口令" required />
+            <button id="btn-toggle-pwd" type="button" class="pwd-toggle" aria-label="显示或隐藏口令" title="显示或隐藏口令">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </button>
+          </div>
+          <button id="btn-login" type="submit" class="login-submit">登录管理后台</button>
+        </form>
+        <div id="login-err" class="alert error hidden" role="alert"></div>
+      </div>
+    </section>
+
+    <!-- 已登录控制台面板 -->
+    <section id="panel" class="hidden">
+      <div class="section-heading">
         <h2>运行总览</h2>
-        <div class="grid" id="stats-grid"></div>
+        <div id="server-caps-pills" class="chip-list"></div>
+      </div>
+      <div class="kpi-grid" id="stats-grid"></div>
+
+      <div class="section-heading">
+        <h2>热更新策略</h2>
+      </div>
+      <div class="policy-grid">
+        <!-- 服务端中转转发配置 -->
+        <article class="card policy-card">
+          <div class="card-head">
+            <div class="card-head-left">
+              <h2>服务端中转转发</h2>
+              <p class="card-desc">修改后立即持久化并向所有在线客户端广播 <code>server.capabilities.updated</code>。</p>
+            </div>
+            <span id="relay-status-badge" class="badge">加载中</span>
+          </div>
+
+          <div class="policy-body">
+            <label class="toggle-banner" id="relay-toggle-banner" for="relay-enabled">
+              <div class="toggle-copy">
+                <span class="toggle-title" id="relay-toggle-title">仅允许 P2P 直连</span>
+                <span class="toggle-desc" id="relay-toggle-desc">关闭状态下不消耗服务端转发带宽，P2P 失败时将直接提示客户端。</span>
+              </div>
+              <span class="switch">
+                <input id="relay-enabled" type="checkbox" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </label>
+
+            <div class="field-grid" id="relay-fields">
+              <div class="field">
+                <label for="relay-max-bytes">单文件大小上限</label>
+                <div class="input-group">
+                  <input id="relay-max-bytes" type="number" min="0" step="any" placeholder="0" />
+                  <select id="relay-max-bytes-unit" class="unit-select" aria-label="单文件大小单位">
+                    <option value="1">B</option>
+                    <option value="1024">KiB</option>
+                    <option value="1048576">MiB</option>
+                    <option value="1073741824">GiB</option>
+                  </select>
+                </div>
+                <span class="field-hint" id="relay-max-bytes-hint">0 = 不限</span>
+              </div>
+
+              <div class="field">
+                <label for="relay-rate-bps">全服总限速</label>
+                <div class="input-group">
+                  <input id="relay-rate-bps" type="number" min="0" step="any" placeholder="0" />
+                  <select id="relay-rate-bps-unit" class="unit-select" aria-label="全服限速单位">
+                    <option value="1">B/s</option>
+                    <option value="1024">KiB/s</option>
+                    <option value="1048576">MiB/s</option>
+                  </select>
+                </div>
+                <span class="field-hint" id="relay-rate-bps-hint">0 = 不限</span>
+              </div>
+
+              <div class="field">
+                <label for="relay-conn-bps">单连接限速</label>
+                <div class="input-group">
+                  <input id="relay-conn-bps" type="number" min="0" step="any" placeholder="0" />
+                  <select id="relay-conn-bps-unit" class="unit-select" aria-label="单连接限速单位">
+                    <option value="1">B/s</option>
+                    <option value="1024">KiB/s</option>
+                    <option value="1048576">MiB/s</option>
+                  </select>
+                </div>
+                <span class="field-hint" id="relay-conn-bps-hint">0 = 不限</span>
+              </div>
+
+              <div class="field">
+                <label for="relay-max-sessions">最大并发会话</label>
+                <div class="input-group">
+                  <input id="relay-max-sessions" type="number" min="0" step="1" placeholder="0" />
+                  <span class="unit-tag">路</span>
+                </div>
+                <span class="field-hint" id="relay-max-sessions-hint">0 = 不限并发</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card-footer">
+            <span id="relay-dirty" class="dirty-tag hidden">有未保存更改</span>
+            <div class="footer-btns">
+              <button id="btn-reset-relay" type="button" class="secondary sm" disabled>还原</button>
+              <button id="btn-save-relay" type="button" class="sm">保存并生效</button>
+            </div>
+          </div>
+          <div id="relay-msg" class="alert info hidden" role="status"></div>
+        </article>
+
+        <!-- 纯文本暂存策略配置 -->
+        <article class="card policy-card">
+          <div class="card-head">
+            <div class="card-head-left">
+              <h2>纯文本暂存策略</h2>
+              <p class="card-desc">控制在有效期内服务端暂存纯文本的开关与配额，保存后立即生效并广播。</p>
+            </div>
+            <span id="tc-status-badge" class="badge">加载中</span>
+          </div>
+
+          <div class="policy-body">
+            <label class="toggle-banner" id="tc-toggle-banner" for="tc-enabled">
+              <div class="toggle-copy">
+                <span class="toggle-title" id="tc-toggle-title">发布端离线仍可读</span>
+                <span class="toggle-desc" id="tc-toggle-desc">开启后符合大小限制的纯文本将由服务端暂存，发布端离线也可随时查看。</span>
+              </div>
+              <span class="switch">
+                <input id="tc-enabled" type="checkbox" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </label>
+
+            <div class="field-grid" id="tc-fields">
+              <div class="field">
+                <label for="tc-max-bytes">单条文本上限</label>
+                <div class="input-group">
+                  <input id="tc-max-bytes" type="number" min="0" step="any" placeholder="0" />
+                  <select id="tc-max-bytes-unit" class="unit-select" aria-label="单条文本上限单位">
+                    <option value="1">B</option>
+                    <option value="1024">KiB</option>
+                    <option value="1048576">MiB</option>
+                  </select>
+                </div>
+                <span class="field-hint" id="tc-max-bytes-hint">0 = 不限</span>
+              </div>
+
+              <div class="field">
+                <label for="tc-total-quota">全服暂存总配额</label>
+                <div class="input-group">
+                  <input id="tc-total-quota" type="number" min="0" step="any" placeholder="0" />
+                  <select id="tc-total-quota-unit" class="unit-select" aria-label="总配额单位">
+                    <option value="1">B</option>
+                    <option value="1024">KiB</option>
+                    <option value="1048576">MiB</option>
+                    <option value="1073741824">GiB</option>
+                  </select>
+                </div>
+                <span class="field-hint" id="tc-total-quota-hint">0 = 不限</span>
+              </div>
+            </div>
+
+            <div class="quota-meter">
+              <div class="quota-row">
+                <span>当前暂存空间占用</span>
+                <span id="tc-quota-text">0 B / 不限</span>
+              </div>
+              <div class="quota-bar"><div id="tc-quota-fill"></div></div>
+            </div>
+          </div>
+
+          <div class="card-footer">
+            <span id="tc-dirty" class="dirty-tag hidden">有未保存更改</span>
+            <div class="footer-btns">
+              <button id="btn-reset-tc" type="button" class="secondary sm" disabled>还原</button>
+              <button id="btn-save-tc" type="button" class="sm">保存文本暂存策略</button>
+            </div>
+          </div>
+          <div id="tc-msg" class="alert info hidden" role="status"></div>
+        </article>
       </div>
 
-      <div class="card">
-        <h2>服务端中转转发（热开关）</h2>
-        <p style="color:var(--muted);font-size:13px;">切换后立即持久化并向所有在线客户端广播 <code>server.capabilities.updated</code>。</p>
-        <div class="grid">
-          <div>
-            <label>转发状态</label>
-            <select id="relay-enabled">
-              <option value="false">关闭（仅允许 P2P 直连）</option>
-              <option value="true">开启（P2P 失败时允许中转）</option>
-            </select>
+      <!-- 在线节点表 -->
+      <article class="card">
+        <div class="table-toolbar">
+          <div class="table-title-row">
+            <h2>在线节点</h2>
+            <span id="nodes-count" class="count-pill">0</span>
           </div>
-          <div>
-            <label>单文件上限（字节，0=不限）</label>
-            <input id="relay-max-bytes" type="number" />
-          </div>
-          <div>
-            <label>全服限速（字节/秒，0=不限）</label>
-            <input id="relay-rate-bps" type="number" />
-          </div>
-          <div>
-            <label>单连接限速（字节/秒，0=不限）</label>
-            <input id="relay-conn-bps" type="number" />
-          </div>
+          <input id="nodes-filter" class="search-input" type="search" placeholder="搜索昵称、NodeID、平台或域…" />
         </div>
-        <div class="actions">
-          <button id="btn-save-relay">保存并生效</button>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>NodeID</th>
+                <th>设备昵称</th>
+                <th>平台</th>
+                <th>所属域</th>
+                <th>来源地址</th>
+                <th>接入时间</th>
+              </tr>
+            </thead>
+            <tbody id="nodes-body"></tbody>
+          </table>
         </div>
-        <div id="relay-msg" class="alert info hidden"></div>
-      </div>
+      </article>
 
-      <div class="card">
-        <h2>纯文本暂存策略（热更新）</h2>
-        <p style="color:var(--muted);font-size:13px;">控制服务端在过期时间内暂存纯文本的开关与大小配额，保存后立即生效并广播能力变更。</p>
-        <div class="grid">
-          <div>
-            <label>暂存状态</label>
-            <select id="tc-enabled">
-              <option value="true">开启（发布端离线仍可读）</option>
-              <option value="false">关闭（仅 P2P/中转获取）</option>
-            </select>
+      <!-- 域列表 -->
+      <article class="card">
+        <div class="table-toolbar">
+          <div class="table-title-row">
+            <h2>域列表</h2>
+            <span id="domains-count" class="count-pill">0</span>
           </div>
-          <div>
-            <label>单条文本上限（字节，0=不限）</label>
-            <input id="tc-max-bytes" type="number" />
-          </div>
-          <div>
-            <label>全服暂存总配额（字节，0=不限）</label>
-            <input id="tc-total-quota" type="number" />
-          </div>
+          <input id="domains-filter" class="search-input" type="search" placeholder="搜索域名称…" />
         </div>
-        <div class="actions">
-          <button id="btn-save-tc">保存文本暂存策略</button>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>域名</th>
+                <th>保护模式</th>
+                <th>在线人数</th>
+                <th>空闲回收</th>
+                <th>最近活跃</th>
+              </tr>
+            </thead>
+            <tbody id="domains-body"></tbody>
+          </table>
         </div>
-        <div id="tc-msg" class="alert info hidden"></div>
-      </div>
+      </article>
+    </section>
+  </main>
 
-      <div class="card">
-        <h2>在线节点</h2>
-        <table>
-          <thead><tr><th>NodeID</th><th>昵称</th><th>平台</th><th>所属域</th><th>来源地址</th></tr></thead>
-          <tbody id="nodes-body"></tbody>
-        </table>
-      </div>
-
-      <div class="card">
-        <h2>域列表</h2>
-        <table>
-          <thead><tr><th>域名</th><th>类型</th><th>在线人数</th><th>空闲回收(天)</th></tr></thead>
-          <tbody id="domains-body"></tbody>
-        </table>
-      </div>
-    </div>
-  </div>
   <script src="/static/admin.js"></script>
 </body>
 </html>

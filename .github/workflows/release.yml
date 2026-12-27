@@ -207,6 +207,7 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o gui/mshare-core ./cmd/mshare-core
           cd gui && flutter pub get && flutter build linux --release
           cp mshare-core build/linux/x64/release/bundle/mshare-core
+          cp assets/app_icon.png build/linux/x64/release/bundle/multi-share.png
           cp ../deploy/desktop/multi-share.desktop build/linux/x64/release/bundle/multi-share.desktop
           echo "=== 最高 glibc 依赖版本 ==="
           objdump -T build/linux/x64/release/bundle/multi_share_gui build/linux/x64/release/bundle/lib/*.so | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5 || true

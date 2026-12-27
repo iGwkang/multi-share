@@ -25,11 +25,11 @@ auth:
 domain:
   allow_public_create: true
   whitelist: []
-  idle_ttl_days: 30
+  idle_ttl_days: 7
   max_peers_per_domain: 200
 
 share:
-  tombstone_ttl_days: 30
+  tombstone_ttl_days: 7
 
 text_cache:
   enabled: true

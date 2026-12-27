@@ -1,0 +1,55 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mshare-server-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "observability": {
+    "enabled": true
+  },
+  // 同源复用仓库根目录 web/static 静态资源（由 Worker 先行路由 /s/* /u/* /sw.js /admin /static/*）
+  "assets": {
+    "directory": "../web/static",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "none",
+    "not_found_handling": "none"
+  },
+  // 有状态控制面 WS Hub、公共 API、SQLite 持久化与可选轻量中转统一托管在 SQLite Durable Object
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MSHARE_HUB",
+        "class_name": "MultiShareHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MultiShareHub"]
+    }
+  ],
+  // 安全默认值严格对齐 deploy/config.example.yaml（默认关闭中转与管理后台）
+  // 敏感配置（MSHARE_SERVER_TOKEN / MSHARE_ADMIN_PASSWORD / MSHARE_ADMIN_PASSWORD_HASH）请使用 `wrangler secret put`
+  "vars": {
+    "MSHARE_PUBLIC_URL": "",
+    "MSHARE_GC_INTERVAL": "60s",
+    "MSHARE_AUTH_RATE_LIMIT_PER_MIN": "20",
+    "MSHARE_DOMAIN_ALLOW_PUBLIC_CREATE": "true",
+    "MSHARE_DOMAIN_WHITELIST": "",
+    "MSHARE_DOMAIN_IDLE_TTL_DAYS": "7",
+    "MSHARE_DOMAIN_MAX_PEERS_PER_DOMAIN": "200",
+    "MSHARE_SHARE_TOMBSTONE_TTL_DAYS": "7",
+    "MSHARE_TEXT_CACHE_ENABLED": "true",
+    "MSHARE_TEXT_CACHE_MAX_BYTES": "1048576",
+    "MSHARE_TEXT_CACHE_TOTAL_QUOTA_BYTES": "268435456",
+    "MSHARE_RELAY_ENABLED": "false",
+    "MSHARE_RELAY_MAX_FILE_BYTES": "52428800",
+    "MSHARE_RELAY_RATE_LIMIT_BPS": "52428800",
+    "MSHARE_RELAY_PER_CONN_BPS": "10485760",
+    "MSHARE_RELAY_MAX_CONCURRENT_SESSIONS": "32",
+    "MSHARE_ADMIN_ENABLED": "false",
+    "MSHARE_ADMIN_SESSION_TTL": "12h",
+    "MSHARE_ICE_SERVERS_JSON": "[{\"urls\":[\"stun:stun.cloudflare.com:3478\"]}]"
+  }
+}

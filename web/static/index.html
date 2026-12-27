@@ -4,18 +4,28 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>multi-share 分享页</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="alternate icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <div class="container">
-    <div class="brand">
-      <h1>multi-share</h1>
+  <header class="topbar">
+    <div class="topbar-inner narrow">
+      <a href="/" class="brand-link">
+        <img src="/static/icon.svg" alt="multi-share" class="brand-icon" />
+        <div class="brand-title-group">
+          <h1 class="brand-title">multi-share</h1>
+        </div>
+      </a>
       <span id="status-badge" class="badge">加载中</span>
     </div>
+  </header>
+
+  <main class="container">
     <div id="root" class="card">
-      <p>正在读取信息…</p>
+      <p class="card-desc">正在读取分享信息…</p>
     </div>
-  </div>
+  </main>
   <script src="/static/vendor/argon2.umd.min.js"></script>
   <script src="/static/crypto.js"></script>
   <script src="/static/frames.js"></script>

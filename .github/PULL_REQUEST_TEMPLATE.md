@@ -14,6 +14,7 @@
 ## 影响组件
 
 - [ ] `mshare-server` / `internal/server`
+- [ ] `workers-server`（Cloudflare Workers 服务端）
 - [ ] `mshare` CLI / TUI
 - [ ] `mshare-core` / `mobile` / `internal/core`
 - [ ] `gui`（Flutter）
@@ -24,6 +25,7 @@
 ## 校验清单
 
 - [ ] 已运行 `go vet ./...` 与 `go test -count=1 ./...`（如改动 Go 代码）
+- [ ] 如改动 Go 服务端或协议，已同步更新 `workers-server/` 并通过 `cd workers-server && npm test && npm run deploy:dry-run`
 - [ ] 已运行 `node --test web/crypto_vectors.test.mjs`（如改动 Web 或加解密逻辑）
 - [ ] 已运行 `cd gui && flutter analyze && flutter test`（如改动 Flutter 或 Dart 加解密逻辑）
 - [ ] 若变更协议、错误码或加密格式，已同步更新 `docs/protocol.md` / `docs/security-and-ux.md` 及三端互通向量

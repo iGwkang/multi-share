@@ -9,10 +9,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/iGwkang/multi-share/internal/autostart"
 	"github.com/iGwkang/multi-share/internal/core"
 	"github.com/iGwkang/multi-share/internal/crypto"
 	"github.com/iGwkang/multi-share/internal/transport/lan"
@@ -88,6 +90,7 @@ func main() {
 		newGetCmd(),
 		newLanCmd(),
 		newServeCmd(),
+		newAutostartCmd(),
 		newTUICmd(),
 	)
 	if err := root.Execute(); err != nil {
@@ -613,6 +616,126 @@ func newServeCmd() *cobra.Command {
 			<-ctx.Done()
 		},
 	}
+}
+
+func cliAutostartSpec(startNow bool) (autostart.Spec, error) {
+	var args []string
+	if strings.TrimSpace(globalDataDir) != "" {
+		absDir, err := filepath.Abs(globalDataDir)
+		if err != nil {
+			return autostart.Spec{}, fmt.Errorf("解析 --data-dir 路径失败: %w", err)
+		}
+		args = append(args, "--data-dir", absDir)
+	}
+	args = append(args, "serve")
+	return autostart.Spec{
+		Kind:        autostart.KindCLI,
+		Name:        "multi-share-cli",
+		DisplayName: "multi-share CLI",
+		Description: "multi-share 独立 CLI 驻留做种服务",
+		Args:        args,
+		Scope:       autostart.ScopeUser,
+		StartNow:    startNow,
+	}, nil
+}
+
+func printCLIAutostartStatus(w io.Writer, st autostart.Status, asJSON bool) {
+	if asJSON {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(st)
+		return
+	}
+	stateText := "未开启"
+	if st.Enabled {
+		stateText = "已开启"
+	}
+	fmt.Fprintf(w, "开机自启动: %s\n", stateText)
+	fmt.Fprintf(w, "实现方式:   %s (scope=%s)\n", st.Backend, st.Scope)
+	fmt.Fprintf(w, "配置位置:   %s\n", st.TargetPath)
+	if st.Command != "" {
+		fmt.Fprintf(w, "启动命令:   %s\n", st.Command)
+	}
+	if st.Detail != "" {
+		fmt.Fprintf(w, "状态说明:   %s\n", st.Detail)
+	}
+}
+
+func newAutostartCmd() *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "autostart",
+		Short: "管理 CLI 后台做种（mshare serve）的开机自启动",
+		Run: func(cmd *cobra.Command, args []string) {
+			spec, err := cliAutostartSpec(false)
+			if err != nil {
+				printErrAndExit(err)
+			}
+			st, err := autostart.Query(spec)
+			if err != nil {
+				printErrAndExit(err)
+			}
+			printCLIAutostartStatus(cmd.OutOrStdout(), st, asJSON)
+		},
+	}
+	cmd.PersistentFlags().BoolVar(&asJSON, "json", false, "以 JSON 格式输出真实状态")
+
+	statusCmd := &cobra.Command{
+		Use:   "status",
+		Short: "查询当前系统真实的开机自启动状态",
+		Run: func(cmd *cobra.Command, args []string) {
+			spec, err := cliAutostartSpec(false)
+			if err != nil {
+				printErrAndExit(err)
+			}
+			st, err := autostart.Query(spec)
+			if err != nil {
+				printErrAndExit(err)
+			}
+			printCLIAutostartStatus(cmd.OutOrStdout(), st, asJSON)
+		},
+	}
+
+	var enableNow bool
+	enableCmd := &cobra.Command{
+		Use:     "enable",
+		Aliases: []string{"on"},
+		Short:   "开启 CLI 开机自启动（随系统登录自动运行 mshare serve）",
+		Run: func(cmd *cobra.Command, args []string) {
+			spec, err := cliAutostartSpec(enableNow)
+			if err != nil {
+				printErrAndExit(err)
+			}
+			st, err := autostart.Enable(spec)
+			if err != nil {
+				printErrAndExit(err)
+			}
+			printCLIAutostartStatus(cmd.OutOrStdout(), st, asJSON)
+		},
+	}
+	enableCmd.Flags().BoolVar(&enableNow, "now", false, "启用后立即启动后台服务（Linux systemd / macOS launchd）")
+
+	var disableNow bool
+	disableCmd := &cobra.Command{
+		Use:     "disable",
+		Aliases: []string{"off"},
+		Short:   "关闭 CLI 开机自启动",
+		Run: func(cmd *cobra.Command, args []string) {
+			spec, err := cliAutostartSpec(disableNow)
+			if err != nil {
+				printErrAndExit(err)
+			}
+			st, err := autostart.Disable(spec)
+			if err != nil {
+				printErrAndExit(err)
+			}
+			printCLIAutostartStatus(cmd.OutOrStdout(), st, asJSON)
+		},
+	}
+	disableCmd.Flags().BoolVar(&disableNow, "now", false, "关闭的同时停止后台服务（Linux systemd）")
+
+	cmd.AddCommand(statusCmd, enableCmd, disableCmd)
+	return cmd
 }
 
 func splitTrim(csv string) []string {

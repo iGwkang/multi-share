@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../models/models.dart';
 import '../state/app_state.dart';
+import '../theme/app_theme.dart';
+import '../widgets/ui_kit.dart';
 
 /// 域与发现页：展示服务端（含转发能力徽标）、已加入域、在线节点与可见分享。
 class DomainsScreen extends StatefulWidget {
@@ -29,29 +31,46 @@ class _DomainsScreenState extends State<DomainsScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('添加自部署服务端'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
+        title: const Row(
           children: [
-            TextField(
-              controller: urlCtrl,
-              decoration: const InputDecoration(labelText: '服务端地址（如 https://share.example.com）', border: OutlineInputBorder()),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(labelText: '别名（可选）', border: OutlineInputBorder()),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: tokenCtrl,
-              decoration: const InputDecoration(labelText: '接入密钥 X-Server-Token（可选）', border: OutlineInputBorder()),
-            ),
+            Icon(Icons.dns_rounded, size: 22),
+            SizedBox(width: 10),
+            Text('添加自部署服务端'),
           ],
+        ),
+        content: SizedBox(
+          width: 440,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: urlCtrl,
+                decoration: const InputDecoration(
+                  labelText: '服务端地址',
+                  hintText: 'https://share.example.com',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(
+                  labelText: '别名（可选）',
+                  hintText: '例如 公司内网 / 家用 NAS',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: tokenCtrl,
+                decoration: const InputDecoration(
+                  labelText: '接入密钥 X-Server-Token（可选）',
+                ),
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('添加')),
+          FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('确认添加')),
         ],
       ),
     );
@@ -86,37 +105,48 @@ class _DomainsScreenState extends State<DomainsScreen> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setLocal) => AlertDialog(
-          title: const Text('加入或创建域'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
+          title: const Row(
             children: [
-              DropdownButtonFormField<String>(
-                initialValue: selectedServer,
-                decoration: const InputDecoration(labelText: '目标服务端', border: OutlineInputBorder()),
-                items: servers
-                    .map((s) => DropdownMenuItem(value: s.serverId, child: Text('${s.name} (${s.baseUrl})')))
-                    .toList(),
-                onChanged: (v) => setLocal(() => selectedServer = v ?? selectedServer),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: domCtrl,
-                decoration: const InputDecoration(labelText: '域名称', border: OutlineInputBorder()),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: pwdCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: '域密码（留空表示无密码域）',
-                  border: OutlineInputBorder(),
-                ),
-              ),
+              Icon(Icons.group_add_rounded, size: 22),
+              SizedBox(width: 10),
+              Text('加入或创建域'),
             ],
+          ),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  initialValue: selectedServer,
+                  decoration: const InputDecoration(labelText: '目标服务端'),
+                  items: servers
+                      .map((s) => DropdownMenuItem(value: s.serverId, child: Text('${s.name} (${s.baseUrl})')))
+                      .toList(),
+                  onChanged: (v) => setLocal(() => selectedServer = v ?? selectedServer),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: domCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '域名称',
+                    hintText: '例如 my-team 或 dev-sync',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: pwdCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: '域密码（留空表示无密码公开域）',
+                  ),
+                ),
+              ],
+            ),
           ),
           actions: [
             TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('加入')),
+            FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('加入域')),
           ],
         ),
       ),
@@ -138,140 +168,341 @@ class _DomainsScreenState extends State<DomainsScreen> {
     pwdCtrl.dispose();
   }
 
+  Widget _buildFilterChip(String value, String label) {
+    final c = AppColors.of(context);
+    final selected = _kindFilter == value;
+    return ChoiceChip(
+      label: Text(label),
+      selected: selected,
+      showCheckmark: false,
+      labelStyle: Theme.of(context).textTheme.labelMedium?.copyWith(
+            color: selected ? c.accent : c.textSecondary,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          ),
+      selectedColor: c.accent.withValues(alpha: 0.14),
+      side: BorderSide(color: selected ? c.accent.withValues(alpha: 0.45) : c.border),
+      onSelected: (_) => setState(() => _kindFilter = value),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final textTheme = Theme.of(context).textTheme;
     final servers = widget.state.status?.servers ?? const <ServerStatus>[];
     final domains = widget.state.domains;
 
     return Padding(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(24, 22, 24, 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              FilledButton.tonalIcon(
-                onPressed: _showAddServerDialog,
-                icon: const Icon(Icons.dns),
-                label: const Text('添加服务端'),
-              ),
-              FilledButton.tonalIcon(
-                onPressed: _showJoinDomainDialog,
-                icon: const Icon(Icons.group_add),
-                label: const Text('加入域'),
-              ),
-              SizedBox(
-                width: 220,
-                child: TextField(
-                  decoration: const InputDecoration(
-                    hintText: '搜索域内分享标题…',
-                    prefixIcon: Icon(Icons.search),
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  onChanged: (v) => setState(() => _keyword = v.trim().toLowerCase()),
+          PageHeader(
+            title: '域与发现',
+            subtitle: '浏览已连接服务端、同域在线设备与可访问共享资源',
+            trailing: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _showAddServerDialog,
+                  icon: const Icon(Icons.dns_outlined, size: 17),
+                  label: const Text('添加服务端'),
                 ),
-              ),
-              DropdownButton<String>(
-                value: _kindFilter,
-                items: const [
-                  DropdownMenuItem(value: 'all', child: Text('全部类型')),
-                  DropdownMenuItem(value: 'file', child: Text('文件')),
-                  DropdownMenuItem(value: 'folder', child: Text('文件夹')),
-                  DropdownMenuItem(value: 'text', child: Text('纯文本')),
-                ],
-                onChanged: (v) => setState(() => _kindFilter = v ?? 'all'),
-              ),
-            ],
+                FilledButton.tonalIcon(
+                  onPressed: _showJoinDomainDialog,
+                  icon: const Icon(Icons.group_add_outlined, size: 18),
+                  label: const Text('加入域'),
+                ),
+              ],
+            ),
           ),
-          const SizedBox(height: 12),
-          if (servers.isNotEmpty)
+
+          // 已接入服务端状态条
+          if (servers.isNotEmpty) ...[
             Wrap(
               spacing: 8,
-              runSpacing: 6,
+              runSpacing: 8,
               children: servers.map((s) {
-                final relayBadge = s.capabilities.relayEnabled ? '中转开' : '仅P2P';
-                return Chip(
-                  avatar: Icon(
-                    Icons.circle,
-                    size: 12,
-                    color: s.connected ? Colors.green : Colors.grey,
+                final relayText = s.capabilities.relayEnabled ? '中转开' : '仅 P2P';
+                return Tooltip(
+                  message: s.baseUrl,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: c.surface,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: c.border),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: s.connected ? c.success : c.textMuted,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          s.name,
+                          style: textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(width: 8),
+                        StatusPill(
+                          label: relayText,
+                          tone: s.capabilities.relayEnabled ? PillTone.success : PillTone.neutral,
+                        ),
+                      ],
+                    ),
                   ),
-                  label: Text('${s.name} [$relayBadge]'),
                 );
               }).toList(),
             ),
-          const SizedBox(height: 12),
+            const SizedBox(height: 14),
+          ],
+
+          // 搜索与类型筛选栏
+          if (domains.isNotEmpty) ...[
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                SizedBox(
+                  width: 280,
+                  child: TextField(
+                    decoration: const InputDecoration(
+                      hintText: '搜索域内分享标题…',
+                      prefixIcon: Icon(Icons.search_rounded, size: 19),
+                    ),
+                    onChanged: (v) => setState(() => _keyword = v.trim().toLowerCase()),
+                  ),
+                ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    _buildFilterChip('all', '全部'),
+                    _buildFilterChip('file', '文件'),
+                    _buildFilterChip('folder', '文件夹'),
+                    _buildFilterChip('text', '纯文本'),
+                  ],
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+          ],
+
+          // 域列表或空状态引导
           Expanded(
             child: domains.isEmpty
-                ? const Center(
-                    child: Text('尚未加入任何域，请点击上方「添加服务端」与「加入域」开始。'),
+                ? EmptyStateView(
+                    icon: servers.isEmpty ? Icons.dns_outlined : Icons.hub_outlined,
+                    title: servers.isEmpty ? '开始配置你的第一个服务端' : '尚未加入任何共享域',
+                    description: servers.isEmpty
+                        ? '添加自部署 mshare-server 地址后，即可跨设备发现节点并加密分享文件与文本。'
+                        : '加入或创建一个域，同域成员上线后可实时发现彼此并共享资源。',
+                    action: Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        if (servers.isEmpty)
+                          FilledButton.icon(
+                            onPressed: _showAddServerDialog,
+                            icon: const Icon(Icons.dns_rounded, size: 18),
+                            label: const Text('添加服务端'),
+                          )
+                        else
+                          FilledButton.icon(
+                            onPressed: _showJoinDomainDialog,
+                            icon: const Icon(Icons.group_add_rounded, size: 18),
+                            label: const Text('加入或创建域'),
+                          ),
+                      ],
+                    ),
                   )
-                : ListView.builder(
+                : ListView.separated(
                     itemCount: domains.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 14),
                     itemBuilder: (ctx, i) {
                       final d = domains[i];
                       final filteredShares = d.shares.where((sh) {
-                        if (_kindFilter != 'all' && sh.kind != _kindFilter) return false;
+                        if (_kindFilter != 'all') {
+                          if (_kindFilter == 'file' && sh.kind != 'file' && sh.kind != 'multi_file') {
+                            return false;
+                          } else if (_kindFilter != 'file' && sh.kind != _kindFilter) {
+                            return false;
+                          }
+                        }
                         if (_keyword.isNotEmpty && !sh.title.toLowerCase().contains(_keyword)) {
                           return false;
                         }
                         return true;
                       }).toList();
-                      return Card(
-                        margin: const EdgeInsets.only(bottom: 12),
-                        child: ExpansionTile(
-                          initiallyExpanded: true,
-                          title: Text('${d.serverName} / ${d.domainName}${d.hasPassword ? ' 🔒' : ''}'),
-                          subtitle: Text('在线节点：${d.peers.length} · 可见分享：${filteredShares.length}'),
-                          trailing: IconButton(
-                            tooltip: '退出域',
-                            icon: const Icon(Icons.logout),
-                            onPressed: () async {
-                              await widget.state.api?.leaveDomain(
-                                server: d.serverId,
-                                domain: d.domainName,
-                              );
-                              await widget.state.refreshAll();
-                            },
-                          ),
-                          children: [
-                            if (d.peers.isNotEmpty)
-                              Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                                child: Wrap(
-                                  spacing: 6,
-                                  children: d.peers
-                                      .map((p) => Chip(label: Text('${p.nickname} (${p.platform})', style: const TextStyle(fontSize: 11))))
-                                      .toList(),
+
+                      return Material(
+                        color: c.surface,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          side: BorderSide(color: c.border),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Theme(
+                          data: Theme.of(ctx).copyWith(dividerColor: Colors.transparent),
+                          child: ExpansionTile(
+                            initiallyExpanded: true,
+                            tilePadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
+                            childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 16),
+                            title: Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(d.domainName, style: textTheme.titleMedium),
+                                StatusPill(label: d.serverName, tone: PillTone.neutral),
+                                if (d.hasPassword)
+                                  const StatusPill(
+                                    label: '加密域',
+                                    tone: PillTone.e2ee,
+                                    icon: Icons.lock_outline_rounded,
+                                  ),
+                              ],
+                            ),
+                            subtitle: Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                '在线节点 ${d.peers.length} · 可见分享 ${filteredShares.length}',
+                                style: AppTypography.tabular(
+                                  textTheme.bodySmall!.copyWith(color: c.textSecondary),
                                 ),
                               ),
-                            if (filteredShares.isEmpty)
-                              const Padding(
-                                padding: EdgeInsets.all(16),
-                                child: Text('当前域暂无符合条件的分享', style: TextStyle(color: Colors.grey)),
-                              )
-                            else
-                              for (final sh in filteredShares)
-                                ListTile(
-                                  leading: Icon(sh.kind == 'text' ? Icons.notes : (sh.kind == 'folder' ? Icons.folder : Icons.insert_drive_file)),
-                                  title: Text(sh.e2eeEnabled && sh.title.isEmpty ? '加密分享（E2EE）' : sh.title),
-                                  subtitle: Text(
-                                    '发布者：${sh.nickname} · ${formatBytes(sh.totalSize)} · ${sh.publisherOnline ? '在线' : (sh.textCached ? '文本已暂存' : '离线')}',
-                                  ),
-                                  trailing: FilledButton.tonal(
-                                    onPressed: () => widget.onOpenShareUrl(sh.shareBaseUrl),
-                                    child: const Text('预览/下载'),
+                            ),
+                            trailing: IconButton(
+                              tooltip: '退出域',
+                              icon: const Icon(Icons.logout_rounded, size: 19),
+                              onPressed: () async {
+                                await widget.state.api?.leaveDomain(
+                                  server: d.serverId,
+                                  domain: d.domainName,
+                                );
+                                await widget.state.refreshAll();
+                              },
+                            ),
+                            children: [
+                              if (d.peers.isNotEmpty) ...[
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: Wrap(
+                                    spacing: 6,
+                                    runSpacing: 6,
+                                    children: d.peers
+                                        .map(
+                                          (p) => StatusPill(
+                                            label: '${p.nickname} (${p.platform})',
+                                            icon: platformIcon(p.platform),
+                                            tone: PillTone.success,
+                                          ),
+                                        )
+                                        .toList(),
                                   ),
                                 ),
-                          ],
+                                const SizedBox(height: 12),
+                              ],
+                              Divider(color: c.border),
+                              const SizedBox(height: 8),
+                              if (filteredShares.isEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(vertical: 16),
+                                  child: Text(
+                                    '当前域暂无符合筛选条件的分享条目',
+                                    style: textTheme.bodySmall?.copyWith(color: c.textMuted),
+                                  ),
+                                )
+                              else
+                                Column(
+                                  children: [
+                                    for (var idx = 0; idx < filteredShares.length; idx++) ...[
+                                      if (idx > 0) Divider(color: c.border.withValues(alpha: 0.7)),
+                                      _buildShareRow(ctx, filteredShares[idx]),
+                                    ],
+                                  ],
+                                ),
+                            ],
+                          ),
                         ),
                       );
                     },
                   ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildShareRow(BuildContext context, DomainShareView sh) {
+    final c = AppColors.of(context);
+    final textTheme = Theme.of(context).textTheme;
+    final title = sh.e2eeEnabled && sh.title.isEmpty ? '加密分享（E2EE）' : sh.title;
+    final statusLabel = sh.publisherOnline ? '发布端在线' : (sh.textCached ? '文本已暂存' : '发布端离线');
+    final statusTone = sh.publisherOnline
+        ? PillTone.success
+        : (sh.textCached ? PillTone.e2ee : PillTone.neutral);
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          FileKindBadge(kind: sh.kind, size: 38),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 7,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      title,
+                      style: textTheme.titleSmall,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (sh.e2eeEnabled) const StatusPill(label: 'E2EE', tone: PillTone.e2ee),
+                    if (sh.hasPasscode)
+                      const StatusPill(label: '需提取码', tone: PillTone.warning, icon: Icons.key_rounded),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      '发布者：${sh.nickname}',
+                      style: textTheme.bodySmall?.copyWith(color: c.textSecondary),
+                    ),
+                    Text(
+                      formatBytes(sh.totalSize),
+                      style: AppTypography.tabular(textTheme.bodySmall!.copyWith(color: c.textSecondary)),
+                    ),
+                    StatusPill(label: statusLabel, tone: statusTone, showDot: true),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          FilledButton.tonal(
+            onPressed: () => widget.onOpenShareUrl(sh.shareBaseUrl),
+            child: const Text('预览 / 下载'),
           ),
         ],
       ),

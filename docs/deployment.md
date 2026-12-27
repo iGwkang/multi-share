@@ -137,3 +137,37 @@ sqlite3 /data/mshare-server.db ".backup '/backup/mshare-server-$(date +%F).db'"
 1. 按上述命令备份数据库。
 2. 替换新版本 `mshare-server` 二进制（或拉取新镜像）。
 3. 重启服务（Schema 迁移会在启动时以 `CREATE TABLE IF NOT EXISTS` 幂等执行）。
+
+---
+
+## 7. Cloudflare Workers + Durable Objects（SQLite）无服务器部署
+
+仓库内置与 Go 服务端 100% 协议兼容的 Cloudflare Workers 服务端实现（目录 [`workers-server/`](../workers-server/README.md)），适合**无需自建 VPS、以 P2P 直连 + 文本暂存为主**的轻量部署场景：
+
+- **技术架构**：Workers Static Assets（直接同源复用 `web/static/`）+ SQLite-backed Durable Objects（`MultiShareHub` + WebSocket Hibernation API）+ 原生 Web Crypto（`Ed25519` 握手验签 + `PBKDF2-SHA256` 服务端内部口令哈希）。
+- **默认安全策略**：默认关闭中转（`MSHARE_RELAY_ENABLED="false"`）与管理后台（`MSHARE_ADMIN_ENABLED="false"`），内置 UDP STUN 关闭并默认下发 `stun:stun.cloudflare.com:3478`（可通过 `MSHARE_ICE_SERVERS_JSON` 追加自定义 TURN，例如 Cloudflare Realtime TURN 或自建 Coturn）。
+
+### 7.1 快速部署步骤
+
+```bash
+cd workers-server
+npm install
+
+# （可选）配置服务端接入密钥
+npx wrangler secret put MSHARE_SERVER_TOKEN
+
+# （可选）开启管理后台：先将 wrangler.jsonc 中 MSHARE_ADMIN_ENABLED 改为 "true"
+npm run hash-password
+npx wrangler secret put MSHARE_ADMIN_PASSWORD_HASH
+
+# 发布 Worker、静态前端资源与 SQLite Durable Object 迁移
+npm run deploy
+```
+
+> 建议为 Worker 绑定自定义域名并在 `workers-server/wrangler.jsonc` 中设置 `MSHARE_PUBLIC_URL`（例如 `"https://share.example.com"`），以保证 `canonical_server_origin` 稳定不变。
+
+### 7.2 适用边界说明
+
+1. **纯 P2P + 文本暂存场景**：Free / Paid 套餐均可稳定运行（SQLite Durable Objects 支持 Free 套餐，带 5 GB 存储；Paid 套餐单 DO 上限 10 GB）。
+2. **中转转发场景**：`workers-server` 已实现 `ws_tunnel` 与 `http_stream` 中转及 `/admin` 热开关，但默认单文件上限收紧至 `50 MiB`；如需高频或 GB 级大文件中转，推荐使用 Go 版 `mshare-server` 或外部 Coturn TURN。
+3. **双端同步维护**：修改 Go 服务端协议、错误码、路由或核心表时必须同步更新 `workers-server/`，详见根目录 [AGENTS.md](../AGENTS.md) 与自动化校验脚本 `workers-server/scripts/check-parity.mjs`。

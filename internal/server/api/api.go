@@ -188,6 +188,17 @@ func (sr *ServerRouter) Handler() http.Handler {
 	if sr.webFS != nil {
 		fileSrv := http.FileServer(http.FS(sr.webFS))
 		mux.Handle("GET /static/", http.StripPrefix("/static/", fileSrv))
+		mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+			data, err := fs.ReadFile(sr.webFS, "favicon.ico")
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "image/x-icon")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		})
 		mux.HandleFunc("GET /sw.js", func(w http.ResponseWriter, r *http.Request) {
 			data, err := fs.ReadFile(sr.webFS, "sw.js")
 			if err != nil {

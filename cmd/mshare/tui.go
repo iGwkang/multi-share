@@ -10,6 +10,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/iGwkang/multi-share/internal/autostart"
 	"github.com/iGwkang/multi-share/internal/core"
 	"github.com/iGwkang/multi-share/internal/storage/clientdb"
 	"github.com/iGwkang/multi-share/pkg/protocol"
@@ -43,21 +44,68 @@ type domainShareItem struct {
 }
 
 type tuiModel struct {
-	eng         *core.Engine
-	focus       int // 0=服务端与域 1=域内分享 2=我的分享
-	cursors     [3]int
-	width       int
-	height      int
-	searching   bool
-	searchQuery string
-	statusMsg   string
+	eng              *core.Engine
+	focus            int // 0=服务端与域 1=域内分享 2=我的分享
+	cursors          [3]int
+	width            int
+	height           int
+	searching        bool
+	searchQuery      string
+	statusMsg        string
+	autostartEnabled bool
+	autostartKnown   bool
+	tickCount        int
 }
 
 func initialTUIModel(eng *core.Engine) tuiModel {
-	return tuiModel{
+	m := tuiModel{
 		eng:       eng,
-		statusMsg: "Tab 切区 | j/k 移动 | / 搜索 | y 复制链接 | r 续期 | d 删除 | q 退出",
+		statusMsg: "Tab 切区 | j/k 移动 | / 搜索 | y 复制链接 | r 续期 | d 删除 | a 自启动 | q 退出",
 	}
+	return m.refreshAutostartState()
+}
+
+func (m tuiModel) refreshAutostartState() tuiModel {
+	spec, err := cliAutostartSpec(false)
+	if err != nil {
+		return m
+	}
+	if st, err := autostart.Query(spec); err == nil {
+		m.autostartEnabled = st.Enabled
+		m.autostartKnown = true
+	}
+	return m
+}
+
+func (m tuiModel) handleToggleAutostart() tuiModel {
+	spec, err := cliAutostartSpec(false)
+	if err != nil {
+		m.statusMsg = fmt.Sprintf("自启动操作失败: %v", err)
+		return m
+	}
+	cur, err := autostart.Query(spec)
+	if err != nil {
+		m.statusMsg = fmt.Sprintf("读取自启动状态失败: %v", err)
+		return m
+	}
+	var st autostart.Status
+	if cur.Enabled {
+		st, err = autostart.Disable(spec)
+	} else {
+		st, err = autostart.Enable(spec)
+	}
+	if err != nil {
+		m.statusMsg = fmt.Sprintf("切换开机自启动失败: %v", err)
+		return m.refreshAutostartState()
+	}
+	m.autostartEnabled = st.Enabled
+	m.autostartKnown = true
+	if st.Enabled {
+		m.statusMsg = fmt.Sprintf("已开启 CLI 开机自启动（%s）", st.Backend)
+	} else {
+		m.statusMsg = fmt.Sprintf("已关闭 CLI 开机自启动（%s）", st.Backend)
+	}
+	return m
 }
 
 func (m tuiModel) Init() tea.Cmd {
@@ -120,6 +168,10 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 	case tickMsg:
+		m.tickCount++
+		if m.tickCount%5 == 0 {
+			m = m.refreshAutostartState()
+		}
 		return m, tea.Tick(1*time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
 	case tea.KeyMsg:
 		key := msg.String()
@@ -170,6 +222,8 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = m.handleRenewSelected()
 		case "d", "x":
 			m = m.handleDeleteSelected()
+		case "a":
+			m = m.handleToggleAutostart()
 		}
 	}
 	return m, nil
@@ -417,8 +471,16 @@ func (m tuiModel) View() string {
 	if m.searching {
 		searchLine = lipgloss.NewStyle().Foreground(lipgloss.Color("220")).Render("/ " + m.searchQuery + "_") + "\n"
 	}
+	autostartLabel := "自启动: 未知"
+	if m.autostartKnown {
+		if m.autostartEnabled {
+			autostartLabel = "自启动: 开"
+		} else {
+			autostartLabel = "自启动: 关"
+		}
+	}
 	footer := lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Render(
-		fmt.Sprintf("NodeID: %s | %s | %s", m.eng.NodeID()[:12], transferSummary, m.statusMsg),
+		fmt.Sprintf("NodeID: %s | %s | %s | %s", m.eng.NodeID()[:12], autostartLabel, transferSummary, m.statusMsg),
 	)
 	return lipgloss.JoinVertical(lipgloss.Left, body, searchLine+footer)
 }

@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../models/models.dart';
+import '../theme/app_theme.dart';
+import 'ui_kit.dart';
 
 /// 发布分享弹窗：完整实现过期预设、可见范围、无密码域 E2EE 禁选与个人主页互斥校验。
 class PublishDialog extends StatefulWidget {
@@ -200,123 +202,202 @@ class _PublishDialogState extends State<PublishDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final textTheme = Theme.of(context).textTheme;
+
     return AlertDialog(
-      title: const Text('发布分享'),
+      titlePadding: const EdgeInsets.fromLTRB(22, 20, 14, 12),
+      contentPadding: const EdgeInsets.fromLTRB(22, 4, 22, 16),
+      actionsPadding: const EdgeInsets.fromLTRB(22, 0, 22, 18),
+      title: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: c.accent.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Icon(Icons.upload_file_rounded, size: 19, color: c.accent),
+          ),
+          const SizedBox(width: 10),
+          const Expanded(child: Text('发布分享')),
+          IconButton(
+            tooltip: '关闭',
+            visualDensity: VisualDensity.compact,
+            onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+            icon: const Icon(Icons.close_rounded, size: 19),
+          ),
+        ],
+      ),
       content: SizedBox(
-        width: 560,
+        width: 580,
         child: SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(value: 'file', label: Text('文件')),
-                  ButtonSegment(value: 'folder', label: Text('文件夹')),
-                  ButtonSegment(value: 'text', label: Text('纯文本')),
-                ],
-                selected: {_kind == 'multi_file' ? 'file' : _kind},
-                onSelectionChanged: (s) {
-                  setState(() => _kind = s.first);
-                },
+              SizedBox(
+                width: double.infinity,
+                child: SegmentedButton<String>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(value: 'file', icon: Icon(Icons.insert_drive_file_outlined, size: 16), label: Text('文件')),
+                    ButtonSegment(value: 'folder', icon: Icon(Icons.folder_outlined, size: 16), label: Text('文件夹')),
+                    ButtonSegment(value: 'text', icon: Icon(Icons.notes_rounded, size: 16), label: Text('纯文本')),
+                  ],
+                  selected: {_kind == 'multi_file' ? 'file' : _kind},
+                  onSelectionChanged: (s) {
+                    setState(() => _kind = s.first);
+                  },
+                ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 14),
               if (_kind == 'text') ...[
                 TextField(
                   controller: _textCtrl,
                   maxLines: 5,
+                  style: AppTypography.mono(context, fontSize: 13),
                   decoration: InputDecoration(
                     labelText: '文本内容（服务端默认可暂存 ≤ 1 MiB）',
-                    border: const OutlineInputBorder(),
+                    alignLabelWithHint: true,
                     suffixIcon: IconButton(
                       tooltip: '从剪贴板粘贴',
                       onPressed: _pasteClipboard,
-                      icon: const Icon(Icons.content_paste),
+                      icon: const Icon(Icons.content_paste_rounded, size: 18),
                     ),
                   ),
                 ),
               ] else ...[
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    OutlinedButton.icon(
-                      onPressed: _pickFiles,
-                      icon: const Icon(Icons.attach_file),
-                      label: const Text('选择文件'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _pickFolder,
-                      icon: const Icon(Icons.folder_open),
-                      label: const Text('选择文件夹'),
-                    ),
-                  ],
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: c.surfaceRecessed,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: c.borderStrong),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton.tonalIcon(
+                            onPressed: _pickFiles,
+                            icon: const Icon(Icons.attach_file_rounded, size: 17),
+                            label: const Text('选择文件'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _pickFolder,
+                            icon: const Icon(Icons.folder_open_rounded, size: 17),
+                            label: const Text('选择文件夹'),
+                          ),
+                          if (_paths.isNotEmpty)
+                            TextButton(
+                              onPressed: () => setState(() => _paths = []),
+                              child: const Text('清空已选'),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      if (_paths.isEmpty)
+                        Text(
+                          '尚未选择路径（桌面端按原路径直接引用，不重复拷贝磁盘空间）',
+                          style: textTheme.bodySmall?.copyWith(color: c.textMuted),
+                        )
+                      else
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: c.surface,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: c.border),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              StatusPill(
+                                label: _kind == 'folder' ? '已选文件夹' : '已选 ${_paths.length} 个文件',
+                                tone: PillTone.info,
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                _paths.join('\n'),
+                                style: AppTypography.mono(context, fontSize: 12, color: c.textSecondary),
+                                maxLines: 4,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 6),
-                if (_paths.isEmpty)
-                  const Text('未选择任何路径（桌面端按路径引用，不重复拷贝）', style: TextStyle(fontSize: 12, color: Colors.grey))
-                else
-                  Text(_paths.join('\n'), style: const TextStyle(fontSize: 12)),
               ],
-              const SizedBox(height: 12),
+              const SizedBox(height: 14),
               TextField(
                 controller: _titleCtrl,
                 decoration: const InputDecoration(
                   labelText: '标题（可选，默认取文件名）',
-                  border: OutlineInputBorder(),
-                  isDense: true,
                 ),
               ),
               const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: _ttlPreset,
-                decoration: const InputDecoration(
-                  labelText: '过期时间',
-                  border: OutlineInputBorder(),
-                  isDense: true,
-                ),
-                items: const [
-                  DropdownMenuItem(value: '1d', child: Text('1 天')),
-                  DropdownMenuItem(value: '3d', child: Text('3 天')),
-                  DropdownMenuItem(value: '7d', child: Text('7 天')),
-                  DropdownMenuItem(value: '30d', child: Text('30 天')),
-                  DropdownMenuItem(value: 'never', child: Text('永不过期')),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      initialValue: _ttlPreset,
+                      decoration: const InputDecoration(labelText: '过期时间'),
+                      items: const [
+                        DropdownMenuItem(value: '1d', child: Text('1 天')),
+                        DropdownMenuItem(value: '3d', child: Text('3 天')),
+                        DropdownMenuItem(value: '7d', child: Text('7 天')),
+                        DropdownMenuItem(value: '30d', child: Text('30 天')),
+                        DropdownMenuItem(value: 'never', child: Text('永不过期')),
+                      ],
+                      onChanged: (v) => setState(() => _ttlPreset = v ?? '7d'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 2,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: _visibilityMode,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: '可见范围'),
+                      items: const [
+                        DropdownMenuItem(value: 'all_domains', child: Text('全部已加入域')),
+                        DropdownMenuItem(value: 'selected_domains', child: Text('指定 (服务端, 域名)')),
+                        DropdownMenuItem(value: 'link_only', child: Text('仅链接可见（单独分享）')),
+                      ],
+                      onChanged: (v) {
+                        setState(() {
+                          _visibilityMode = v ?? 'all_domains';
+                          _syncMutexFlags();
+                        });
+                      },
+                    ),
+                  ),
                 ],
-                onChanged: (v) => setState(() => _ttlPreset = v ?? '7d'),
-              ),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: _visibilityMode,
-                decoration: const InputDecoration(
-                  labelText: '可见范围',
-                  border: OutlineInputBorder(),
-                  isDense: true,
-                ),
-                items: const [
-                  DropdownMenuItem(value: 'all_domains', child: Text('全部已加入域')),
-                  DropdownMenuItem(value: 'selected_domains', child: Text('指定 (服务端, 域名)')),
-                  DropdownMenuItem(value: 'link_only', child: Text('仅链接可见（单独分享）')),
-                ],
-                onChanged: (v) {
-                  setState(() {
-                    _visibilityMode = v ?? 'all_domains';
-                    _syncMutexFlags();
-                  });
-                },
               ),
               if (_visibilityMode == 'selected_domains') ...[
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
                 if (widget.domains.isEmpty)
-                  const Text('尚未加入任何域', style: TextStyle(fontSize: 12, color: Colors.orange))
+                  Text('尚未加入任何域', style: textTheme.bodySmall?.copyWith(color: c.warningText))
                 else
                   Wrap(
                     spacing: 6,
-                    runSpacing: 4,
+                    runSpacing: 6,
                     children: widget.domains.map((d) {
                       final key = '${d.serverId}::${d.domainName}';
                       final selected = _selectedDomainKeys.contains(key);
                       final disabledByPublic = _publicProfile && d.hasPassword;
                       return FilterChip(
-                        label: Text('${d.serverName}/${d.domainName}${d.hasPassword ? ' 🔒' : ''}'),
+                        avatar: d.hasPassword ? const Icon(Icons.lock_outline_rounded, size: 15) : null,
+                        label: Text('${d.serverName}/${d.domainName}'),
                         selected: selected,
                         onSelected: disabledByPublic
                             ? null
@@ -335,10 +416,12 @@ class _PublishDialogState extends State<PublishDialog> {
                   ),
               ],
               if (_visibilityMode == 'link_only' && widget.servers.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                const Text('生成 URL 的目标服务端：', style: TextStyle(fontSize: 12)),
+                const SizedBox(height: 10),
+                Text('生成 URL 的目标服务端：', style: textTheme.labelMedium),
+                const SizedBox(height: 6),
                 Wrap(
                   spacing: 6,
+                  runSpacing: 6,
                   children: widget.servers.map((s) {
                     return FilterChip(
                       label: Text(s.name),
@@ -356,83 +439,99 @@ class _PublishDialogState extends State<PublishDialog> {
                   }).toList(),
                 ),
               ],
-              const Divider(height: 20),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                key: const Key('switch_e2ee'),
-                title: const Text('严格端到端加密（E2EE）'),
-                subtitle: _e2eeDisabledByDomain
-                    ? const Text(
-                        '无密码域不支持域内 E2EE，请切换为「仅链接可见」以启用 #k= 加密',
-                        style: TextStyle(color: Colors.orange, fontSize: 12),
-                      )
-                    : const Text('密文封包传输，服务端不可见内容与明文标题', style: TextStyle(fontSize: 12)),
-                value: _e2ee,
-                onChanged: (_e2eeDisabledByDomain || _publicProfile)
-                    ? null
-                    : (v) {
-                        setState(() {
-                          _e2ee = v;
-                          _syncMutexFlags();
-                        });
-                      },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                key: const Key('switch_public_profile'),
-                title: const Text('显示在个人分享主页'),
-                subtitle: _publicProfileBlocked
-                    ? const Text(
-                        '仅公开、未加密、非单独分享且未绑定有密码域的条目可展示在个人主页',
-                        style: TextStyle(fontSize: 12, color: Colors.grey),
-                      )
-                    : const Text(
-                        '该分享将在个人主页对任何拿到主页链接的人公开可见',
-                        style: TextStyle(fontSize: 12, color: Colors.amber),
+              const SizedBox(height: 16),
+              Material(
+                color: c.surfaceRecessed,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: BorderSide(color: c.border),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 6, 10, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        key: const Key('switch_e2ee'),
+                        title: Text('严格端到端加密（E2EE）', style: textTheme.titleSmall),
+                        subtitle: _e2eeDisabledByDomain
+                            ? Text(
+                                '无密码域不支持域内 E2EE，请切换为「仅链接可见」以启用 #k= 加密',
+                                style: textTheme.labelSmall?.copyWith(color: c.warningText),
+                              )
+                            : Text(
+                                '密文封包传输，服务端不可见内容与明文标题',
+                                style: textTheme.labelSmall?.copyWith(color: c.textSecondary),
+                              ),
+                        value: _e2ee,
+                        onChanged: (_e2eeDisabledByDomain || _publicProfile)
+                            ? null
+                            : (v) {
+                                setState(() {
+                                  _e2ee = v;
+                                  _syncMutexFlags();
+                                });
+                              },
                       ),
-                value: _publicProfile,
-                onChanged: _publicProfileBlocked
-                    ? null
-                    : (v) {
-                        setState(() {
-                          _publicProfile = v;
-                          _syncMutexFlags();
-                        });
-                      },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                key: const Key('switch_domain_auth'),
-                title: const Text('打开链接时要求校验所属域密码'),
-                value: _requireDomainAuth,
-                onChanged: (_visibilityMode == 'link_only' || _publicProfile || !_hasPasswordDomain)
-                    ? null
-                    : (v) {
-                        setState(() {
-                          _requireDomainAuth = v;
-                          _syncMutexFlags();
-                        });
-                      },
-              ),
-              if (_requireDomainAuth && _passwordDomainNames.isNotEmpty) ...[
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: DropdownButtonFormField<String>(
-                    initialValue: _authDomainName,
-                    decoration: const InputDecoration(
-                      labelText: '限定校验域（可选）',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                    items: [
-                      const DropdownMenuItem(value: '', child: Text('任一已绑定加密域均可')),
-                      for (final dn in _passwordDomainNames)
-                        DropdownMenuItem(value: dn, child: Text('仅限域：$dn')),
+                      Divider(color: c.border),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        key: const Key('switch_public_profile'),
+                        title: Text('显示在个人分享主页', style: textTheme.titleSmall),
+                        subtitle: _publicProfileBlocked
+                            ? Text(
+                                '仅公开、未加密、非单独分享且未绑定有密码域的条目可展示在个人主页',
+                                style: textTheme.labelSmall?.copyWith(color: c.textMuted),
+                              )
+                            : Text(
+                                '该分享将在个人主页对任何拿到主页链接的人公开可见',
+                                style: textTheme.labelSmall?.copyWith(color: c.warningText),
+                              ),
+                        value: _publicProfile,
+                        onChanged: _publicProfileBlocked
+                            ? null
+                            : (v) {
+                                setState(() {
+                                  _publicProfile = v;
+                                  _syncMutexFlags();
+                                });
+                              },
+                      ),
+                      Divider(color: c.border),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        key: const Key('switch_domain_auth'),
+                        title: Text('打开链接时要求校验所属域密码', style: textTheme.titleSmall),
+                        value: _requireDomainAuth,
+                        onChanged: (_visibilityMode == 'link_only' || _publicProfile || !_hasPasswordDomain)
+                            ? null
+                            : (v) {
+                                setState(() {
+                                  _requireDomainAuth = v;
+                                  _syncMutexFlags();
+                                });
+                              },
+                      ),
+                      if (_requireDomainAuth && _passwordDomainNames.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        DropdownButtonFormField<String>(
+                          initialValue: _authDomainName,
+                          decoration: const InputDecoration(labelText: '限定校验域（可选）'),
+                          items: [
+                            const DropdownMenuItem(value: '', child: Text('任一已绑定加密域均可')),
+                            for (final dn in _passwordDomainNames)
+                              DropdownMenuItem(value: dn, child: Text('仅限域：$dn')),
+                          ],
+                          onChanged: (v) => setState(() => _authDomainName = v ?? ''),
+                        ),
+                      ],
                     ],
-                    onChanged: (v) => setState(() => _authDomainName = v ?? ''),
                   ),
                 ),
-              ],
+              ),
+              const SizedBox(height: 12),
               Row(
                 children: [
                   Expanded(
@@ -440,28 +539,33 @@ class _PublishDialogState extends State<PublishDialog> {
                       controller: _passcodeCtrl,
                       decoration: const InputDecoration(
                         labelText: '提取码（可选）',
-                        border: OutlineInputBorder(),
-                        isDense: true,
                       ),
                     ),
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: TextField(
                       controller: _maxDlCtrl,
                       keyboardType: TextInputType.number,
                       decoration: const InputDecoration(
                         labelText: '最大下载次数（1=阅后即焚）',
-                        border: OutlineInputBorder(),
-                        isDense: true,
                       ),
                     ),
                   ),
                 ],
               ),
               if (_errorText != null) ...[
-                const SizedBox(height: 10),
-                Text(_errorText!, style: const TextStyle(color: Colors.redAccent, fontSize: 13)),
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: c.dangerSoft,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: c.danger.withValues(alpha: 0.35)),
+                  ),
+                  child: Text(_errorText!, style: textTheme.bodySmall?.copyWith(color: c.dangerText)),
+                ),
               ],
             ],
           ),
@@ -472,9 +576,16 @@ class _PublishDialogState extends State<PublishDialog> {
           onPressed: _submitting ? null : () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
-        FilledButton(
+        FilledButton.icon(
           onPressed: _submitting ? null : _submit,
-          child: Text(_submitting ? '发布中…' : '发布并生成链接'),
+          icon: _submitting
+              ? const SizedBox(
+                  width: 15,
+                  height: 15,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                )
+              : const Icon(Icons.check_rounded, size: 18),
+          label: Text(_submitting ? '发布中…' : '发布并生成链接'),
         ),
       ],
     );
@@ -496,69 +607,125 @@ class UrlSummaryDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final textTheme = Theme.of(context).textTheme;
     final allText = urls.map((u) => u.shareUrl).join('\n');
+
     return AlertDialog(
-      title: Text('已生成分享链接：$title'),
+      title: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: c.successSoft,
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Icon(Icons.check_circle_outline_rounded, color: c.successText, size: 20),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '已生成分享链接：$title',
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
       content: SizedBox(
-        width: 520,
+        width: 540,
         child: SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
               for (final u in urls)
-                Card(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  child: ListTile(
-                    title: Text(u.serverName, style: const TextStyle(fontWeight: FontWeight.w600)),
-                    subtitle: SelectableText(u.shareUrl, style: const TextStyle(fontSize: 12)),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IconButton(
-                          tooltip: '复制链接',
-                          icon: const Icon(Icons.copy),
-                          onPressed: () {
-                            Clipboard.setData(ClipboardData(text: u.shareUrl));
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('已复制链接')),
-                            );
-                          },
+                Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: c.surfaceRecessed,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: c.border),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(u.serverName, style: textTheme.titleSmall),
+                            const SizedBox(height: 4),
+                            SelectableText(
+                              u.shareUrl,
+                              style: AppTypography.mono(context, fontSize: 12, color: c.textSecondary),
+                            ),
+                          ],
                         ),
-                        IconButton(
-                          tooltip: '二维码',
-                          icon: const Icon(Icons.qr_code),
-                          onPressed: () {
-                            showDialog<void>(
-                              context: context,
-                              builder: (_) => AlertDialog(
-                                title: Text('${u.serverName} 二维码'),
-                                content: SizedBox(
-                                  width: 220,
-                                  height: 220,
-                                  child: QrImageView(
-                                    data: u.shareUrl,
-                                    backgroundColor: Colors.white,
-                                  ),
-                                ),
-                                actions: [
-                                  TextButton(
-                                    onPressed: () => Navigator.of(context).pop(),
-                                    child: const Text('关闭'),
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton(
+                        tooltip: '复制链接',
+                        icon: const Icon(Icons.copy_rounded, size: 18),
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: u.shareUrl));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('已复制链接')),
+                          );
+                        },
+                      ),
+                      IconButton(
+                        tooltip: '查看二维码',
+                        icon: const Icon(Icons.qr_code_rounded, size: 19),
+                        onPressed: () {
+                          showDialog<void>(
+                            context: context,
+                            builder: (_) => AlertDialog(
+                              title: Text('${u.serverName} 二维码'),
+                              content: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.all(12),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: SizedBox(
+                                      width: 220,
+                                      height: 220,
+                                      child: QrImageView(
+                                        data: u.shareUrl,
+                                        backgroundColor: Colors.white,
+                                      ),
+                                    ),
                                   ),
                                 ],
                               ),
-                            );
-                          },
-                        ),
-                      ],
-                    ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.of(context).pop(),
+                                  child: const Text('关闭'),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                   ),
                 ),
               for (final w in warnings)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text('警告：$w', style: const TextStyle(color: Colors.orange, fontSize: 12)),
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(top: 6),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: c.warningSoft,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: c.warning.withValues(alpha: 0.35)),
+                  ),
+                  child: Text('提示：$w', style: textTheme.bodySmall?.copyWith(color: c.warningText)),
                 ),
             ],
           ),
@@ -573,7 +740,7 @@ class UrlSummaryDialog extends StatelessWidget {
                 const SnackBar(content: Text('已复制全部链接')),
               );
             },
-            icon: const Icon(Icons.copy_all),
+            icon: const Icon(Icons.copy_all_rounded, size: 18),
             label: const Text('复制全部链接'),
           ),
         FilledButton(

@@ -11,7 +11,7 @@
 - **多服务端 × 多域模型**：客户端可同时连接多个自部署服务端，在每个服务端加入多个「域（Domain）」。域按 `(server_id, domain_name)` 独立管理；首个加入某不存在域的客户端所指定的「名称 + 密码校验值」将创建并锁定该域，**密码可留空**（无密域仅凭域名即可加入）。
 - **源端托管 + 文本有限暂存**：文件始终留在发布端本地（服务端零文件落盘），按路径引用不重复拷贝；纯文本允许服务端在过期时间内暂存（默认单条 ≤ `1 MiB`，管理员可配上限、总配额或关闭），确保发布端离线时文本仍可读。
 - **个人分享列表与灵活可见范围**：每条分享可独立设定为**全部已加入域**、**指定 `(服务端, 域名)` 列表**或**仅链接可见（单独分享）**。支持单文件、多文件集合、文件夹（目录树浏览 / 流式 ZIP 下载）以及纯文本 / 代码 / 剪贴板。
-- **过期墓碑与一键续期**：内置 `1 天` / `3 天` / `7 天` / `30 天` / `永不过期` 预设（可扩展自定义）。过期后服务端立即清理暂存文本并转入墓碑状态（默认保留 `30 天`），宽限期内打开返回已过期提示，发布端支持原地一键续期且保持原链接不变；墓碑清理后客户端自动回退为重新发布生成新链接。
+- **过期墓碑与一键续期**：内置 `1 天` / `3 天` / `7 天` / `30 天` / `永不过期` 预设（可扩展自定义）。过期后服务端立即清理暂存文本并转入墓碑状态（默认保留 `7 天`），宽限期内打开返回已过期提示，发布端支持原地一键续期且保持原链接不变；墓碑清理后客户端自动回退为重新发布生成新链接。
 - **多服务端 URL 与双入口打开**：加入多个服务端时可按绑定服务端批量生成多个 `https://<server>/s/<share_token>` 分享链接（单独分享默认覆盖全部已连服务端），并支持可选的个人分享主页 `/u/<public_profile_token>`（仅展示公开、未加密、非 `link_only` 且未绑定有密码域的活跃条目）。链接支持浏览器打开，也支持通过 `multishare://` 唤起客户端或直接粘贴到 App 中打开。
 - **P2P 优先与显式转发降级**：
   - App / CLI 寻路顺序：`局域网直连（LAN） → WebRTC P2P → 已开转发的服务端中转（多服务端自动容灾）`。
@@ -28,6 +28,7 @@
 | 组件 / 标识 | 形态 | 说明 |
 | :--- | :--- | :--- |
 | `mshare-server` | 单静态 Go 二进制 / Docker 镜像 | 自部署服务端：节点注册与发现、域校验、WebRTC 信令、内置 STUN、可选流式中转、文本暂存、内嵌 Web 落地页与管理后台 |
+| `workers-server` | Cloudflare Workers + SQLite Durable Objects | 与 `mshare-server` 100% 协议兼容的无服务器版服务端，同源复用 `web/static/`，适合免运维 P2P 信令与文本暂存部署 |
 | `mshare` | 单静态 Go 二进制（Win / macOS / Linux） | 独立 CLI 客户端：拥有独立 `NodeID` 与分享列表，提供子命令脚本化操作、`serve` 驻留做种与 `tui` 交互式终端界面 |
 | `mshare-core` | Go 核心库（桌面子进程 / 移动 `gomobile`） | GUI 专属内嵌核心：桌面端以受管本地回环子进程运行（托盘保活），移动端编译为 `.aar` / `.xcframework` 嵌入 |
 | `gui` | Flutter 5 端统一应用 | 覆盖 Windows / macOS / Linux / Android / iOS 的统一图形客户端 |
@@ -79,9 +80,11 @@ multi-share/
 │   └── integration/                # 服务端与客户端端到端（E2E）集成测试
 ├── mobile/                         # gomobile 绑定层（Android .aar / iOS .xcframework）
 ├── web/                            # 浏览器访客落地页 SPA + /admin 管理后台（go:embed 内嵌）
+├── workers-server/                 # Cloudflare Workers + SQLite Durable Objects 服务端（与 Go 服务端同步维护）
 ├── gui/                            # Flutter 5 端 GUI 工程
 ├── deploy/                         # Dockerfile、docker-compose.yml、systemd、Nginx/Caddy 示例
 ├── docs/                           # 架构、通信协议、安全与交互设计、部署运维手册
+├── AGENTS.md                       # 仓库协作规范与 Go ↔ Workers 服务端双端同步映射表
 ├── go.mod                          # 统一 Go Module（纯 Go，零 CGO）
 ├── go.sum
 ├── CONTRIBUTING.md                 # 贡献与本地开发规范
@@ -146,6 +149,9 @@ CGO_ENABLED=0 go build -o ./bin/mshare-core ./cmd/mshare-core
 
 # 浏览器 JS/WASM 与 Go/Dart 固化向量互通测试
 node --test web/crypto_vectors.test.mjs
+
+# Cloudflare Workers 服务端类型检查、双端一致性校验、测试与打包干跑
+cd workers-server && npm test && npm run deploy:dry-run && cd ..
 
 # Flutter 静态分析、互通加密与策略组件测试
 cd gui && flutter analyze && flutter test

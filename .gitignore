@@ -38,6 +38,9 @@ data/
 # 前端依赖与临时目录
 node_modules/
 /web/tmp/
+.wrangler/
+.dev.vars
+workers-server/dist/
 
 # 移动端原生绑定与 Flutter 构建产物
 gui/android/app/libs/*.aar

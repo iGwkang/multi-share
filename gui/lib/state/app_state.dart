@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
@@ -27,13 +27,25 @@ class AppState extends ChangeNotifier {
   Set<String> iosStaleShareIds = {};
   String defaultDownloadDir = '';
   bool wakelockEnabled = false;
+  bool minimizeToTrayOnClose = true;
+  AutostartStatus? autostartStatus;
+  bool autostartBusy = false;
+  ThemeMode themeMode = ThemeMode.dark;
   Uri? pendingDeepLink;
   StreamSubscription<String>? _sseSub;
 
-  AppState({required this.bridge, required this.platform});
+  AppState({required this.bridge, required this.platform}) {
+    platform.minimizeToTrayOnClose = minimizeToTrayOnClose;
+  }
+
+  bool get autostartEnabled => autostartStatus?.enabled ?? false;
 
   bool get hasActiveFileSharing => shares.any(
         (s) => s.status == 'active' && s.kind != 'text',
+      );
+
+  bool get hasActiveTransfers => transfers.any(
+        (t) => t.status == 'running' || t.status == 'connecting',
       );
 
   Future<void> bootstrap() async {
@@ -41,6 +53,10 @@ class AppState extends ChangeNotifier {
     initError = null;
     notifyListeners();
     try {
+      await _loadGuiPrefs();
+      if (platform.isDesktop) {
+        await refreshAutostartStatus();
+      }
       final dlDir = await _resolveDownloadDir();
       defaultDownloadDir = dlDir;
 
@@ -179,9 +195,95 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<File> _guiPrefsFile() async {
+    final dir = await getApplicationSupportDirectory();
+    return File('${dir.path}${Platform.pathSeparator}gui_prefs.json');
+  }
+
+  Future<void> _loadGuiPrefs() async {
+    try {
+      final f = await _guiPrefsFile();
+      if (!await f.exists()) return;
+      final raw = jsonDecode(await f.readAsString());
+      if (raw is Map<String, dynamic>) {
+        final v = raw['minimize_to_tray_on_close'];
+        if (v is bool) {
+          minimizeToTrayOnClose = v;
+          platform.minimizeToTrayOnClose = v;
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveGuiPrefs() async {
+    try {
+      final f = await _guiPrefsFile();
+      if (!await f.parent.exists()) {
+        await f.parent.create(recursive: true);
+      }
+      await f.writeAsString(jsonEncode({
+        'minimize_to_tray_on_close': minimizeToTrayOnClose,
+      }));
+    } catch (_) {}
+  }
+
+  void setMinimizeToTrayOnClose(bool value) {
+    if (minimizeToTrayOnClose == value) return;
+    minimizeToTrayOnClose = value;
+    platform.minimizeToTrayOnClose = value;
+    notifyListeners();
+    unawaited(_saveGuiPrefs());
+  }
+
+  /// 从操作系统实时查询真实开机自启动状态，确保界面按钮与系统实际配置一致。
+  Future<void> refreshAutostartStatus() async {
+    if (!platform.isDesktop) return;
+    try {
+      final st = await platform.queryAutostartStatus();
+      autostartStatus = st;
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  /// 切换开机自启动并回读系统真实状态，防止出现界面状态与系统实际配置脱节。
+  Future<({bool ok, AutostartStatus? status, String? error})> setAutostartEnabled(bool target) async {
+    if (!platform.isDesktop) {
+      return (ok: false, status: autostartStatus, error: '当前平台不支持开机自启动');
+    }
+    autostartBusy = true;
+    notifyListeners();
+    try {
+      final actual = await platform.setAutostartEnabled(target);
+      autostartStatus = actual;
+      final ok = actual.enabled == target;
+      final err = ok
+          ? null
+          : (actual.detail.isNotEmpty ? actual.detail : '开机自启动状态未能按预期生效，请检查系统权限或启动项管理');
+      return (ok: ok, status: actual, error: err);
+    } catch (e) {
+      try {
+        autostartStatus = await platform.queryAutostartStatus();
+      } catch (_) {}
+      return (ok: false, status: autostartStatus, error: e.toString());
+    } finally {
+      autostartBusy = false;
+      notifyListeners();
+    }
+  }
+
   void setDefaultDownloadDir(String dir) {
     defaultDownloadDir = dir;
     notifyListeners();
+  }
+
+  void setThemeMode(ThemeMode mode) {
+    if (themeMode == mode) return;
+    themeMode = mode;
+    notifyListeners();
+  }
+
+  void toggleThemeBrightness(Brightness currentBrightness) {
+    setThemeMode(currentBrightness == Brightness.dark ? ThemeMode.light : ThemeMode.dark);
   }
 
   Future<void> toggleWakelock(bool enable) async {
