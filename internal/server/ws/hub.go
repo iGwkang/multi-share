@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/multi-share/multi-share/internal/crypto"
-	"github.com/multi-share/multi-share/internal/server/config"
-	"github.com/multi-share/multi-share/internal/server/relay"
-	"github.com/multi-share/multi-share/internal/storage/serverdb"
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/internal/crypto"
+	"github.com/iGwkang/multi-share/internal/server/config"
+	"github.com/iGwkang/multi-share/internal/server/relay"
+	"github.com/iGwkang/multi-share/internal/storage/serverdb"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 )
 
 // ClientSession 表示一个已通过控制面 WS 接入的在线客户端。

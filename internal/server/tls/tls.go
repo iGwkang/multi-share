@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/multi-share/multi-share/internal/server/config"
+	"github.com/iGwkang/multi-share/internal/server/config"
 	"golang.org/x/crypto/acme/autocert"
 )
 

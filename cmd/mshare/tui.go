@@ -8,7 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/multi-share/multi-share/internal/core"
+	"github.com/iGwkang/multi-share/internal/core"
 	"github.com/spf13/cobra"
 )
 

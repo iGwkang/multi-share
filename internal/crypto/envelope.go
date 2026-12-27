@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 )
 
 // EnvelopeV1 字节格式常量：version(1B=0x01) || nonce(12B) || ciphertext(N) || tag(16B)

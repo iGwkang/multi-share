@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/multi-share/multi-share/internal/crypto"
-	"github.com/multi-share/multi-share/internal/server/config"
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/internal/crypto"
+	"github.com/iGwkang/multi-share/internal/server/config"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 	"golang.org/x/time/rate"
 )
 

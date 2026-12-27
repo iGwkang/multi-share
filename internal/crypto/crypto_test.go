@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 )
 
 type cryptoVectorFile struct {

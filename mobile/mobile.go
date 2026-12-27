@@ -6,8 +6,8 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/multi-share/multi-share/internal/core"
-	"github.com/multi-share/multi-share/internal/localrpc"
+	"github.com/iGwkang/multi-share/internal/core"
+	"github.com/iGwkang/multi-share/internal/localrpc"
 )
 
 type mobileConfig struct {

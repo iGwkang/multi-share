@@ -13,10 +13,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/multi-share/multi-share/internal/core"
-	"github.com/multi-share/multi-share/internal/crypto"
-	"github.com/multi-share/multi-share/internal/transport/lan"
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/internal/core"
+	"github.com/iGwkang/multi-share/internal/crypto"
+	"github.com/iGwkang/multi-share/internal/transport/lan"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 	"github.com/skip2/go-qrcode"
 	"github.com/spf13/cobra"
 )

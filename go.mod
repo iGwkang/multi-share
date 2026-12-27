@@ -1,4 +1,4 @@
-module github.com/multi-share/multi-share
+module github.com/iGwkang/multi-share
 
 go 1.26.0
 

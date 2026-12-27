@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/multi-share/multi-share/internal/core"
+	"github.com/iGwkang/multi-share/internal/core"
 )
 
 func TestLocalRPCSecurityAndSettings(t *testing.T) {

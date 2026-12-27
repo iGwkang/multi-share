@@ -11,9 +11,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/multi-share/multi-share/internal/crypto"
-	"github.com/multi-share/multi-share/internal/transport/webrtc"
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/internal/crypto"
+	"github.com/iGwkang/multi-share/internal/transport/webrtc"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 )
 
 // ShareProvider 向统一二进制分片帧服务端提供本地文件与权限/计数回调。

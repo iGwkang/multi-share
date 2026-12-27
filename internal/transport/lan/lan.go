@@ -22,8 +22,8 @@ import (
 	"time"
 
 	"github.com/grandcat/zeroconf"
-	"github.com/multi-share/multi-share/internal/crypto"
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/internal/crypto"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 )
 
 // PeerEndpoint 描述局域网发现的对端。

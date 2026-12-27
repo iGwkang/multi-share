@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 )
 
 func TestServerDBLifecycleAndPredicates(t *testing.T) {

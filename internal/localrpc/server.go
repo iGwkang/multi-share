@@ -10,9 +10,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/multi-share/multi-share/internal/core"
-	"github.com/multi-share/multi-share/internal/crypto"
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/internal/core"
+	"github.com/iGwkang/multi-share/internal/crypto"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 )
 
 // Handshake 描述桌面子进程与移动端 gomobile 共用的本地控制面握手信息。

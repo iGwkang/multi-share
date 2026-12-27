@@ -11,10 +11,10 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/multi-share/multi-share/internal/crypto"
-	"github.com/multi-share/multi-share/internal/server"
-	"github.com/multi-share/multi-share/internal/server/config"
-	"github.com/multi-share/multi-share/web"
+	"github.com/iGwkang/multi-share/internal/crypto"
+	"github.com/iGwkang/multi-share/internal/server"
+	"github.com/iGwkang/multi-share/internal/server/config"
+	"github.com/iGwkang/multi-share/web"
 )
 
 func main() {

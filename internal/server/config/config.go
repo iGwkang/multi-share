@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/multi-share/multi-share/internal/crypto"
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/internal/crypto"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 	"gopkg.in/yaml.v3"
 )
 

@@ -22,13 +22,13 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/multi-share/multi-share/internal/crypto"
-	"github.com/multi-share/multi-share/internal/storage/clientdb"
-	"github.com/multi-share/multi-share/internal/transport/lan"
-	trelay "github.com/multi-share/multi-share/internal/transport/relay"
-	"github.com/multi-share/multi-share/internal/transport/transfer"
-	"github.com/multi-share/multi-share/internal/transport/webrtc"
-	"github.com/multi-share/multi-share/pkg/protocol"
+	"github.com/iGwkang/multi-share/internal/crypto"
+	"github.com/iGwkang/multi-share/internal/storage/clientdb"
+	"github.com/iGwkang/multi-share/internal/transport/lan"
+	trelay "github.com/iGwkang/multi-share/internal/transport/relay"
+	"github.com/iGwkang/multi-share/internal/transport/transfer"
+	"github.com/iGwkang/multi-share/internal/transport/webrtc"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 )
 
 const Version = "0.1.0"

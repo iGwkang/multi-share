@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	srelay "github.com/multi-share/multi-share/internal/server/relay"
-	"github.com/multi-share/multi-share/pkg/protocol"
+	srelay "github.com/iGwkang/multi-share/internal/server/relay"
+	"github.com/iGwkang/multi-share/pkg/protocol"
 )
 
 // WSFrameConn 将 WebSocket 二进制消息适配为统一 FrameConn。
