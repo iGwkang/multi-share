@@ -1,0 +1,10 @@
+# multi-share Caddy 反向代理示例（自动 HTTPS）
+# 在 mshare-server config.yaml 中同步设置：
+#   server.trust_proxy_headers: true
+#   server.trusted_proxies: ["127.0.0.1/32", "::1/128"]
+
+share.example.com {
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+    }
+}

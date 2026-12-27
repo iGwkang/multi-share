@@ -1,0 +1,13 @@
+Windows Registry Editor Version 5.00
+
+; 将下面的路径替换为实际安装后的 multi_share_gui.exe 绝对路径后再导入
+[HKEY_CURRENT_USER\Software\Classes\multishare]
+@="URL:multi-share Protocol"
+"URL Protocol"=""
+
+[HKEY_CURRENT_USER\Software\Classes\multishare\shell]
+
+[HKEY_CURRENT_USER\Software\Classes\multishare\shell\open]
+
+[HKEY_CURRENT_USER\Software\Classes\multishare\shell\open\command]
+@="\"C:\\Program Files\\multi-share\\multi_share_gui.exe\" \"%1\""

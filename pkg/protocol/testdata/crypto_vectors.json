@@ -1,0 +1,36 @@
+{
+  "canonical_server_origin": "https://share.example.com",
+  "domain_name": "测试域-alpha",
+  "domain_password": "CorrectHorseBatteryStaple!99",
+  "expected_domain_auth_key": "JJEL6NAeq4Ss8kjR3aIajZj1fle09MEaBbZk9_HJeso",
+  "expected_domain_e2ee_key": "pPQZ19rv315l48DDmVB6EJIycNaBXkNlvllBiOK6HVI",
+  "share_id": "01JGQ9M8K1Z2X3C4V5B6N7M8Q9",
+  "content_key_b64": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI",
+  "keywrap_nonce_b64": "ERERERERERERERER",
+  "expected_wrapped_key_b64": "AREREREREREREREREZzbsu55XuxkzIlh6nN5ZWItWVVTeDtED-YV1J27US9x-7vaBI2pzq5B5xZVrZF7Lw",
+  "manifest_nonce_b64": "IiIiIiIiIiIiIiIi",
+  "manifest_plain": {
+    "title": "机密文档.pdf",
+    "sha256": "2a97516c354b68848cdbd8f54a226a0a55b21ed138e207ad6c5cbb9c00aa5aea",
+    "entries": [
+      {
+        "index": 0,
+        "path": "机密文档.pdf",
+        "size": 4,
+        "mime": "application/pdf",
+        "sha256": "2a97516c354b68848cdbd8f54a226a0a55b21ed138e207ad6c5cbb9c00aa5aea"
+      }
+    ]
+  },
+  "expected_manifest_env_b64": "ASIiIiIiIiIiIiIiIkAg3KaW5X_8rZMaSZSWnPwlU2as3OTNWqVEx85MHtfYLPY60A04eUs-1H3ssJdp3MmgKOT4Aynfs1fgZShoDrQaeXru8WhfsR6HDNF3LlixeIYX0YsNgHwpH0SN0wo4QY5AqEmkVfF3LjMvXAlvVn-R9iLBLhFp9zQp_zof6N2VZp28f6Ioij_2-NHfw8FsBJKPgnsEWWZeZmU3VraAx2kI26nSoDWP9lqi5-FKb-VXbVYY-oKiV34lOH3XThRlwZ-LGk9bqkLZv-DbU9agZRjPq4KpNSSEQsjcffu0A647Vjwg00AmV4ToTEXeXUW2voVVEY4CbeKppMKFhQuKK1ikD0vzsouRALlkK__EGkK65NV8Czb4-MY",
+  "text_mime": "text/plain; charset=utf-8",
+  "text_nonce_b64": "MzMzMzMzMzMzMzMz",
+  "text_plain": "你好，multi-share 端到端加密测试！",
+  "expected_text_env_b64": "ATMzMzMzMzMzMzMzM_6jvXgAagWrf1prY2sR4WZtjvOW_FeszTJyM1SrFHS1hGZHxXcSijV3bZ2AR-GH7F8FLItODi_Dq4uAZCI",
+  "stream_prefix_b64": "AQIDBAUGBwg",
+  "chunk_file_index": 0,
+  "chunk_index": 3,
+  "chunk_is_final": true,
+  "chunk_plain": "chunk-0-payload-测试分片",
+  "expected_chunk_env_b64": "AQECAwQFBgcIAAAAA0wTQmC4PQpgtIWK88wLszUNirTUAMOizEZgf_fDw11ybQOskv2YoUN7QxPf"
+}

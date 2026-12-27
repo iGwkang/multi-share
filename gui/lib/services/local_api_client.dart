@@ -1,0 +1,243 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../models/models.dart';
+
+/// 保留机器错误码与标准中文文案的本地 RPC 异常。
+class ApiException implements Exception {
+  final String code;
+  final String message;
+
+  const ApiException(this.code, this.message);
+
+  @override
+  String toString() => '错误 [$code]: $message';
+}
+
+/// 封装与 mshare-core（桌面子进程 / 移动 gomobile）通信的 /local/v1/* 客户端。
+class LocalApiClient {
+  final int port;
+  final String token;
+  final http.Client _http = http.Client();
+
+  LocalApiClient({required this.port, required this.token});
+
+  String get _base => 'http://127.0.0.1:$port';
+
+  Map<String, String> get _headers => {
+        'Authorization': 'Bearer $token',
+        'Content-Type': 'application/json; charset=utf-8',
+      };
+
+  Future<Map<String, dynamic>> _request(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+  }) async {
+    final uri = Uri.parse('$_base$path');
+    late http.Response res;
+    switch (method) {
+      case 'GET':
+        res = await _http.get(uri, headers: _headers);
+        break;
+      case 'POST':
+        res = await _http.post(uri, headers: _headers, body: body != null ? jsonEncode(body) : null);
+        break;
+      case 'PATCH':
+        res = await _http.patch(uri, headers: _headers, body: body != null ? jsonEncode(body) : null);
+        break;
+      case 'DELETE':
+        res = await _http.delete(uri, headers: _headers);
+        break;
+      default:
+        throw UnsupportedError('不支持的 HTTP 方法: $method');
+    }
+    final decoded = res.body.isEmpty
+        ? <String, dynamic>{}
+        : jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+    if (res.statusCode >= 400) {
+      final err = decoded['error'] as Map<String, dynamic>?;
+      throw ApiException(
+        (err?['code'] ?? 'ERR_BAD_REQUEST') as String,
+        (err?['message'] ?? '请求失败 (${res.statusCode})') as String,
+      );
+    }
+    return decoded;
+  }
+
+  Future<AppStatus> getStatus() async {
+    final j = await _request('GET', '/local/v1/status');
+    return AppStatus.fromJson(j);
+  }
+
+  Future<void> updateNickname(String nickname) async {
+    await _request('PATCH', '/local/v1/settings', body: {'nickname': nickname});
+  }
+
+  Future<List<ServerStatus>> listServers() async {
+    final j = await _request('GET', '/local/v1/servers');
+    return ((j['servers'] as List?) ?? const [])
+        .map((e) => ServerStatus.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<void> addServer({required String url, String name = '', String token = ''}) async {
+    await _request('POST', '/local/v1/servers', body: {
+      'url': url,
+      'name': name,
+      'token': token,
+    });
+  }
+
+  Future<void> removeServer(String idOrName) async {
+    await _request('DELETE', '/local/v1/servers?id=${Uri.encodeQueryComponent(idOrName)}');
+  }
+
+  Future<List<DomainView>> listDomains() async {
+    final j = await _request('GET', '/local/v1/domains');
+    return ((j['domains'] as List?) ?? const [])
+        .map((e) => DomainView.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<void> joinDomain({
+    required String server,
+    required String domain,
+    String password = '',
+  }) async {
+    await _request('POST', '/local/v1/domains', body: {
+      'server': server,
+      'domain': domain,
+      'password': password,
+    });
+  }
+
+  Future<void> leaveDomain({required String server, required String domain}) async {
+    await _request(
+      'DELETE',
+      '/local/v1/domains?server=${Uri.encodeQueryComponent(server)}&domain=${Uri.encodeQueryComponent(domain)}',
+    );
+  }
+
+  Future<List<LocalShare>> listShares({String status = 'all'}) async {
+    final j = await _request('GET', '/local/v1/shares?status=$status');
+    return ((j['shares'] as List?) ?? const [])
+        .map((e) => LocalShare.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<PublishResult> publishShare(PublishOptions opts) async {
+    final j = await _request('POST', '/local/v1/shares', body: opts.toJson());
+    return PublishResult.fromJson(j);
+  }
+
+  Future<({List<ShareURL> urls, bool rebuilt})> renewShare({
+    required String shareId,
+    required String ttlPreset,
+    bool resetDownloads = true,
+  }) async {
+    final j = await _request('PATCH', '/local/v1/shares', body: {
+      'share_id': shareId,
+      'ttl_preset': ttlPreset,
+      'reset_downloads': resetDownloads,
+    });
+    final urls = ((j['urls'] as List?) ?? const [])
+        .map((e) => ShareURL.fromJson(e as Map<String, dynamic>))
+        .toList();
+    return (urls: urls, rebuilt: (j['rebuilt'] ?? false) as bool);
+  }
+
+  Future<void> deleteShare(String shareId) async {
+    await _request('DELETE', '/local/v1/shares?share_id=${Uri.encodeQueryComponent(shareId)}');
+  }
+
+  Future<void> rebindShareSource(String shareId, List<String> paths) async {
+    await _request('POST', '/local/v1/shares/rebind', body: {
+      'share_id': shareId,
+      'paths': paths,
+    });
+  }
+
+  Future<LinkInspection> inspectLink({
+    required String url,
+    String passcode = '',
+    String domainName = '',
+    String domainPassword = '',
+  }) async {
+    final j = await _request('POST', '/local/v1/links/inspect', body: {
+      'url': url,
+      'passcode': passcode,
+      'domain_name': domainName,
+      'domain_password': domainPassword,
+    });
+    return LinkInspection.fromJson(j);
+  }
+
+  Future<List<TransferTask>> listTransfers() async {
+    final j = await _request('GET', '/local/v1/transfers');
+    return ((j['transfers'] as List?) ?? const [])
+        .map((e) => TransferTask.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<({String savePath, String transportMode})> downloadLink({
+    required String rawUrl,
+    required String outputDir,
+    String passcode = '',
+    String domainName = '',
+    String domainPassword = '',
+    int fileIndex = 0,
+    bool zipMode = false,
+  }) async {
+    final j = await _request('POST', '/local/v1/transfers', body: {
+      'raw_url': rawUrl,
+      'output_dir': outputDir,
+      'passcode': passcode,
+      'domain_name': domainName,
+      'domain_password': domainPassword,
+      'file_index': fileIndex,
+      'zip_mode': zipMode,
+    });
+    return (
+      savePath: (j['save_path'] ?? '') as String,
+      transportMode: (j['transport_mode'] ?? '') as String,
+    );
+  }
+
+  Future<void> deleteTransfer(String taskId) async {
+    await _request('DELETE', '/local/v1/transfers?task_id=${Uri.encodeQueryComponent(taskId)}');
+  }
+
+  Future<int> toggleLanOpenMode({required bool enable, String pin = ''}) async {
+    final j = await _request('POST', '/local/v1/lan/toggle', body: {
+      'enable': enable,
+      'pin': pin,
+    });
+    return ((j['port'] ?? 0) as num).toInt();
+  }
+
+  Future<void> shutdown() async {
+    try {
+      await _request('POST', '/local/v1/shutdown');
+    } catch (_) {}
+  }
+
+  /// 订阅 /local/v1/events SSE 实时事件流。
+  Stream<String> subscribeEvents() async* {
+    final req = http.Request('GET', Uri.parse('$_base/local/v1/events'))
+      ..headers['Authorization'] = 'Bearer $token'
+      ..headers['Accept'] = 'text/event-stream';
+    final res = await _http.send(req);
+    await for (final line in res.stream.transform(utf8.decoder).transform(const LineSplitter())) {
+      if (line.startsWith('event:')) {
+        yield line.substring(6).trim();
+      }
+    }
+  }
+
+  void dispose() {
+    _http.close();
+  }
+}

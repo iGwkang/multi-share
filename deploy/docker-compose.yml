@@ -1,0 +1,23 @@
+services:
+  mshare-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: mshare-server
+    restart: unless-stopped
+    ports:
+      - "8080:8080/tcp"
+      - "3478:3478/udp"
+    environment:
+      MSHARE_PUBLIC_URL: "https://share.example.com"
+      MSHARE_DATA_DIR: "/data"
+      # 默认关闭中转转发；如需开启改为 "true"
+      MSHARE_RELAY_ENABLED: "false"
+      # 仅在置于可信反向代理后时设为 "true" 并填写 MSHARE_TRUSTED_PROXIES
+      MSHARE_TRUST_PROXY_HEADERS: "false"
+      MSHARE_TRUSTED_PROXIES: ""
+      # 管理后台默认关闭；启用时同时设置 MSHARE_ADMIN_ENABLED="true" 与口令
+      MSHARE_ADMIN_ENABLED: "false"
+      # MSHARE_ADMIN_PASSWORD: "请改为高强度管理员口令"
+    volumes:
+      - ./data:/data

@@ -1,0 +1,55 @@
+# 构建产物与二进制
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# 本地运行数据与 SQLite
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.part
+
+# 配置文件与敏感信息
+config.yaml
+*.local.yaml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.jks
+key.properties
+
+# 构建发布暂存目录
+/dist/
+/artifacts/
+deploy/data/
+data/
+
+# 前端依赖与临时目录
+node_modules/
+/web/tmp/
+
+# 移动端原生绑定与 Flutter 构建产物
+gui/android/app/libs/*.aar
+gui/android/app/libs/*.jar
+gui/android/.kotlin/
+gui/ios/Frameworks/*.xcframework
+gui/build/
+gui/mshare-core
+gui/mshare-core.exe
+
+# IDE 与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

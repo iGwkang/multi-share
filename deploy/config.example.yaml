@@ -1,0 +1,60 @@
+# mshare-server 默认配置文件示例（安全默认）
+
+server:
+  listen: ":8080"
+  public_url: "https://share.example.com"
+  # 默认不信任反向代理头，防止直连暴露端口时伪造 X-Forwarded-For 绕过限频
+  trust_proxy_headers: false
+  # 仅当置于 Nginx/Caddy 后且 trust_proxy_headers=true 时填写 CIDR，如 ["127.0.0.1/32", "::1/128"]
+  trusted_proxies: []
+  data_dir: "./data"
+  db_path: "./data/mshare-server.db"
+  gc_interval: "60s"
+
+tls:
+  mode: "off"   # off | manual | acme
+  cert_file: ""
+  key_file: ""
+  acme_email: ""
+  acme_domains: []
+
+auth:
+  server_token: ""
+  auth_rate_limit_per_min: 20
+
+domain:
+  allow_public_create: true
+  whitelist: []
+  idle_ttl_days: 30
+  max_peers_per_domain: 200
+
+share:
+  tombstone_ttl_days: 30
+
+text_cache:
+  enabled: true
+  max_bytes: 1048576
+  total_quota_bytes: 268435456
+
+relay:
+  enabled: false
+  max_file_bytes: 2147483648
+  rate_limit_bps: 52428800
+  per_conn_bps: 10485760
+  max_concurrent_sessions: 32
+
+stun:
+  enabled: true
+  listen: ":3478"
+  public_host: ""
+  external_ice_servers: []
+
+admin:
+  enabled: false
+  # 使用 `mshare-server hash-password` 生成标准 PHC Argon2id 哈希
+  password_hash: ""
+  session_ttl: "12h"
+
+log:
+  level: "info"
+  format: "text"

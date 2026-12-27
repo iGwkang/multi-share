@@ -1,0 +1,512 @@
+package transfer
+
+import (
+	"archive/zip"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/multi-share/multi-share/internal/crypto"
+	"github.com/multi-share/multi-share/internal/transport/webrtc"
+	"github.com/multi-share/multi-share/pkg/protocol"
+)
+
+// ShareProvider 向统一二进制分片帧服务端提供本地文件与权限/计数回调。
+type ShareProvider struct {
+	ShareID      string
+	Kind         string
+	E2EEEnabled  bool
+	ContentKey   []byte
+	ManifestJSON string
+	FilePaths    []string
+	EntryNames   []string
+	ArchiveName  string
+	Acquire      func(transferID string) error
+	Release      func(transferID string)
+}
+
+// ServeFrameConn 在任意 FrameConn（LAN/WebRTC/Relay）上响应元数据、分片与流式 ZIP 请求。
+func ServeFrameConn(fc webrtc.FrameConn, provider *ShareProvider) error {
+	return ServeFrameConnWithFirst(fc, nil, provider)
+}
+
+// ServeFrameConnWithFirst 在已读取首帧（例如 LAN 路由查找 share_id）后继续服务后续帧。
+func ServeFrameConnWithFirst(fc webrtc.FrameConn, first *protocol.Frame, provider *ShareProvider) error {
+	defer fc.Close()
+
+	var streamPrefix []byte
+	if provider.E2EEEnabled {
+		var err error
+		streamPrefix, err = crypto.RandomBytes(8)
+		if err != nil {
+			return err
+		}
+	}
+
+	sendErr := func(streamID uint32, pe *protocol.ProtocolError) {
+		if f, err := protocol.NewJSONFrame(protocol.FrameTransferErr, streamID, pe); err == nil {
+			_ = fc.SendFrame(f)
+		}
+	}
+
+	for {
+		var frame *protocol.Frame
+		var err error
+		if first != nil {
+			frame = first
+			first = nil
+		} else {
+			frame, err = fc.RecvFrame()
+			if err != nil {
+				return err
+			}
+		}
+		switch frame.MsgType {
+		case protocol.FrameMetaReq:
+			resp := protocol.MetaRespPayload{
+				ShareID:      provider.ShareID,
+				Kind:         provider.Kind,
+				E2EEEnabled:  provider.E2EEEnabled,
+				ManifestJSON: provider.ManifestJSON,
+			}
+			if len(streamPrefix) > 0 {
+				resp.StreamPrefix = base64.RawURLEncoding.EncodeToString(streamPrefix)
+			}
+			f, err := protocol.NewJSONFrame(protocol.FrameMetaResp, frame.StreamID, resp)
+			if err == nil {
+				_ = fc.SendFrame(f)
+			}
+
+		case protocol.FrameChunkReq:
+			var req protocol.ChunkReqPayload
+			if err := json.Unmarshal(frame.Payload, &req); err != nil {
+				sendErr(frame.StreamID, protocol.NewError(protocol.ErrBadRequest))
+				continue
+			}
+			if int(req.FileIndex) >= len(provider.FilePaths) {
+				sendErr(frame.StreamID, protocol.NewError(protocol.ErrShareNotFound, "文件索引不存在"))
+				continue
+			}
+			if provider.Acquire != nil {
+				if err := provider.Acquire(req.TransferID); err != nil {
+					if pe, ok := err.(*protocol.ProtocolError); ok {
+						sendErr(frame.StreamID, pe)
+					} else {
+						sendErr(frame.StreamID, protocol.NewError(protocol.ErrForbidden, err.Error()))
+					}
+					continue
+				}
+			}
+			sentBytes, err := sendFileRanges(fc, frame.StreamID, provider, req, streamPrefix)
+			if err != nil {
+				if sentBytes == 0 && provider.Release != nil {
+					provider.Release(req.TransferID)
+				}
+				if pe, ok := err.(*protocol.ProtocolError); ok {
+					sendErr(frame.StreamID, pe)
+				} else {
+					sendErr(frame.StreamID, protocol.NewError(protocol.ErrSourceFileMissing, err.Error()))
+				}
+			}
+
+		case protocol.FrameZipStreamReq:
+			var req protocol.ZipStreamReqPayload
+			_ = json.Unmarshal(frame.Payload, &req)
+			if provider.Acquire != nil {
+				if err := provider.Acquire(req.TransferID); err != nil {
+					if pe, ok := err.(*protocol.ProtocolError); ok {
+						sendErr(frame.StreamID, pe)
+					}
+					continue
+				}
+			}
+			if err := sendZipStream(fc, frame.StreamID, provider, streamPrefix); err != nil {
+				if provider.Release != nil {
+					provider.Release(req.TransferID)
+				}
+				sendErr(frame.StreamID, protocol.NewError(protocol.ErrSourceFileMissing, err.Error()))
+			}
+		}
+	}
+}
+
+func sendFileRanges(fc webrtc.FrameConn, streamID uint32, p *ShareProvider, req protocol.ChunkReqPayload, streamPrefix []byte) (int64, error) {
+	fp := p.FilePaths[req.FileIndex]
+	f, err := os.Open(fp)
+	if err != nil {
+		return 0, protocol.NewError(protocol.ErrSourceFileMissing)
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return 0, protocol.NewError(protocol.ErrSourceFileMissing)
+	}
+	totalSize := st.Size()
+	chunkSize := int64(req.ChunkSize)
+	if chunkSize <= 0 || chunkSize > protocol.LANChunkSize {
+		chunkSize = protocol.WebRTCChunkSize
+	}
+
+	var sentBytes int64
+	buf := make([]byte, chunkSize)
+	totalChunks := uint32(1)
+	if totalSize > 0 {
+		totalChunks = uint32((totalSize + chunkSize - 1) / chunkSize)
+	}
+
+	for _, rg := range req.Ranges {
+		for ci := rg.StartChunk; ci <= rg.EndChunk && ci < totalChunks; ci++ {
+			off := int64(ci) * chunkSize
+			var payload []byte
+			if totalSize > 0 {
+				if _, err := f.Seek(off, io.SeekStart); err != nil {
+					return sentBytes, err
+				}
+				toRead := chunkSize
+				if off+toRead > totalSize {
+					toRead = totalSize - off
+				}
+				n, err := io.ReadFull(f, buf[:toRead])
+				if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+					return sentBytes, err
+				}
+				payload = make([]byte, n)
+				copy(payload, buf[:n])
+			}
+			isFinal := ci == totalChunks-1
+			if p.E2EEEnabled {
+				enc, err := crypto.EncryptChunk(p.ContentKey, streamPrefix, p.ShareID, req.FileIndex, ci, isFinal, payload)
+				if err != nil {
+					return sentBytes, err
+				}
+				payload = enc
+			}
+			if err := fc.SendFrame(&protocol.Frame{
+				Version:    protocol.FrameVersion,
+				MsgType:    protocol.FrameChunkData,
+				StreamID:   streamID,
+				FileIndex:  req.FileIndex,
+				ChunkIndex: ci,
+				Offset:     uint64(off),
+				Payload:    payload,
+			}); err != nil {
+				return sentBytes, err
+			}
+			sentBytes += int64(len(payload))
+		}
+	}
+
+	hashHex := ""
+	if _, err := f.Seek(0, io.SeekStart); err == nil {
+		h := sha256.New()
+		_, _ = io.Copy(h, f)
+		hashHex = hex.EncodeToString(h.Sum(nil))
+	}
+	done, _ := protocol.NewJSONFrame(protocol.FrameTransferDone, streamID, protocol.TransferDonePayload{
+		FileIndex:  req.FileIndex,
+		TotalBytes: totalSize,
+		SHA256:     hashHex,
+	})
+	_ = fc.SendFrame(done)
+	return sentBytes, nil
+}
+
+func sendZipStream(fc webrtc.FrameConn, streamID uint32, p *ShareProvider, streamPrefix []byte) error {
+	pr, pw := io.Pipe()
+	go func() {
+		zw := zip.NewWriter(pw)
+		for i, fp := range p.FilePaths {
+			f, err := os.Open(fp)
+			if err != nil {
+				continue
+			}
+			name := filepath.Base(fp)
+			if i < len(p.EntryNames) && p.EntryNames[i] != "" {
+				name = p.EntryNames[i]
+			}
+			w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+			if err == nil {
+				_, _ = io.CopyBuffer(w, f, make([]byte, 64*1024))
+			}
+			_ = f.Close()
+		}
+		_ = zw.Close()
+		_ = pw.Close()
+	}()
+
+	buf := make([]byte, protocol.WebRTCChunkSize)
+	var ci uint32
+	var off uint64
+	var total int64
+	for {
+		n, err := pr.Read(buf)
+		isFinal := err == io.EOF
+		if n > 0 || (isFinal && ci == 0) {
+			payload := make([]byte, n)
+			copy(payload, buf[:n])
+			if p.E2EEEnabled {
+				payload, err = crypto.EncryptChunk(p.ContentKey, streamPrefix, p.ShareID, 0xFFFFFFFE, ci, isFinal, payload)
+				if err != nil {
+					_ = pr.Close()
+					return err
+				}
+			}
+			if werr := fc.SendFrame(&protocol.Frame{
+				Version:    protocol.FrameVersion,
+				MsgType:    protocol.FrameChunkData,
+				StreamID:   streamID,
+				FileIndex:  0xFFFFFFFE,
+				ChunkIndex: ci,
+				Offset:     off,
+				Payload:    payload,
+			}); werr != nil {
+				_ = pr.Close()
+				return werr
+			}
+			off += uint64(n)
+			total += int64(n)
+			ci++
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			_ = pr.Close()
+			return err
+		}
+	}
+	done, _ := protocol.NewJSONFrame(protocol.FrameTransferDone, streamID, protocol.TransferDonePayload{
+		FileIndex:  0xFFFFFFFE,
+		TotalBytes: total,
+	})
+	_ = fc.SendFrame(done)
+	return nil
+}
+
+// Bitmap 工具用于断点续传记录已完成分片。
+func NewBitmap(numChunks uint32) []byte {
+	return make([]byte, (numChunks+7)/8)
+}
+
+func SetBit(bm []byte, idx uint32) {
+	b := idx / 8
+	if int(b) < len(bm) {
+		bm[b] |= 1 << (idx % 8)
+	}
+}
+
+func HasBit(bm []byte, idx uint32) bool {
+	b := idx / 8
+	if int(b) >= len(bm) {
+		return false
+	}
+	return (bm[b] & (1 << (idx % 8))) != 0
+}
+
+// MissingRanges 将位图中未完成的分片合并为连续闭区间。
+func MissingRanges(bm []byte, totalChunks uint32) []protocol.ChunkRange {
+	var ranges []protocol.ChunkRange
+	inRange := false
+	var start uint32
+	for i := uint32(0); i < totalChunks; i++ {
+		if !HasBit(bm, i) {
+			if !inRange {
+				start = i
+				inRange = true
+			}
+		} else if inRange {
+			ranges = append(ranges, protocol.ChunkRange{StartChunk: start, EndChunk: i - 1})
+			inRange = false
+		}
+	}
+	if inRange {
+		ranges = append(ranges, protocol.ChunkRange{StartChunk: start, EndChunk: totalChunks - 1})
+	}
+	return ranges
+}
+
+// DownloadOptions 定义接收端下载与断点续传参数。
+type DownloadOptions struct {
+	ShareID      string
+	TransferID   string
+	FileIndex    uint32
+	TotalSize    int64
+	ExpectedSHA  string
+	ChunkSize    uint32
+	SavePath     string
+	E2EEEnabled  bool
+	ContentKey   []byte
+	ExistingBM   []byte
+	OnProgress   func(transferred int64, bm []byte)
+	ZipMode      bool
+}
+
+// DownloadViaFrameConn 从任意 FrameConn 下载文件或流式 ZIP，支持断点续传与 SHA-256 校验。
+func DownloadViaFrameConn(fc webrtc.FrameConn, opts DownloadOptions) ([]byte, error) {
+	if opts.ChunkSize == 0 {
+		opts.ChunkSize = protocol.WebRTCChunkSize
+	}
+	if err := os.MkdirAll(filepath.Dir(opts.SavePath), 0o755); err != nil {
+		return nil, err
+	}
+	metaReq, _ := protocol.NewJSONFrame(protocol.FrameMetaReq, 1, protocol.MetaReqPayload{
+		ShareID:    opts.ShareID,
+		TransferID: opts.TransferID,
+	})
+	if err := fc.SendFrame(metaReq); err != nil {
+		return nil, err
+	}
+	mf, err := fc.RecvFrame()
+	if err != nil {
+		return nil, err
+	}
+	if mf.MsgType == protocol.FrameTransferErr {
+		var pe protocol.ProtocolError
+		_ = json.Unmarshal(mf.Payload, &pe)
+		return nil, &pe
+	}
+	if mf.MsgType != protocol.FrameMetaResp {
+		return nil, fmt.Errorf("期望 META_RESP，实际 0x%02x", mf.MsgType)
+	}
+	var metaResp protocol.MetaRespPayload
+	_ = json.Unmarshal(mf.Payload, &metaResp)
+	var streamPrefix []byte
+	if metaResp.StreamPrefix != "" {
+		streamPrefix, _ = base64.RawURLEncoding.DecodeString(metaResp.StreamPrefix)
+	}
+
+	partPath := opts.SavePath + ".part"
+	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if opts.ZipMode {
+		if err := f.Truncate(0); err != nil {
+			return nil, err
+		}
+		zr, _ := protocol.NewJSONFrame(protocol.FrameZipStreamReq, 1, protocol.ZipStreamReqPayload{
+			ShareID:    opts.ShareID,
+			TransferID: opts.TransferID,
+		})
+		if err := fc.SendFrame(zr); err != nil {
+			return nil, err
+		}
+	} else {
+		totalChunks := uint32(1)
+		if opts.TotalSize > 0 {
+			totalChunks = uint32((opts.TotalSize + int64(opts.ChunkSize) - 1) / int64(opts.ChunkSize))
+		}
+		bm := opts.ExistingBM
+		if len(bm) != len(NewBitmap(totalChunks)) {
+			bm = NewBitmap(totalChunks)
+		}
+		ranges := MissingRanges(bm, totalChunks)
+		if len(ranges) == 0 {
+			_ = f.Close()
+			if err := os.Rename(partPath, opts.SavePath); err != nil {
+				return nil, err
+			}
+			return bm, nil
+		}
+		cr, _ := protocol.NewJSONFrame(protocol.FrameChunkReq, 1, protocol.ChunkReqPayload{
+			ShareID:    opts.ShareID,
+			TransferID: opts.TransferID,
+			FileIndex:  opts.FileIndex,
+			ChunkSize:  opts.ChunkSize,
+			Ranges:     ranges,
+		})
+		if err := fc.SendFrame(cr); err != nil {
+			return nil, err
+		}
+		opts.ExistingBM = bm
+	}
+
+	bm := opts.ExistingBM
+	totalChunks := uint32(1)
+	if !opts.ZipMode && opts.TotalSize > 0 {
+		totalChunks = uint32((opts.TotalSize + int64(opts.ChunkSize) - 1) / int64(opts.ChunkSize))
+	}
+	var transferred int64
+	for {
+		fr, err := fc.RecvFrame()
+		if err != nil {
+			return bm, err
+		}
+		switch fr.MsgType {
+		case protocol.FrameChunkData:
+			data := fr.Payload
+			if opts.E2EEEnabled {
+				isFinal := opts.ZipMode && false
+				if !opts.ZipMode {
+					isFinal = fr.ChunkIndex == totalChunks-1
+				}
+				var derr error
+				data, derr = crypto.DecryptChunk(opts.ContentKey, streamPrefix, opts.ShareID, fr.FileIndex, fr.ChunkIndex, isFinal, data)
+				if derr != nil {
+					if opts.ZipMode {
+						// 流式 ZIP 无法预知总分片数，尝试 isFinal=true
+						data, derr = crypto.DecryptChunk(opts.ContentKey, streamPrefix, opts.ShareID, fr.FileIndex, fr.ChunkIndex, true, fr.Payload)
+					}
+					if derr != nil {
+						return bm, derr
+					}
+				}
+			}
+			if _, err := f.WriteAt(data, int64(fr.Offset)); err != nil {
+				return bm, err
+			}
+			transferred += int64(len(data))
+			if !opts.ZipMode && bm != nil {
+				SetBit(bm, fr.ChunkIndex)
+			}
+			if opts.OnProgress != nil {
+				opts.OnProgress(transferred, bm)
+			}
+		case protocol.FrameTransferDone:
+			var done protocol.TransferDonePayload
+			_ = json.Unmarshal(fr.Payload, &done)
+			_ = f.Close()
+			if !opts.ZipMode {
+				wantSHA := opts.ExpectedSHA
+				if wantSHA == "" {
+					wantSHA = done.SHA256
+				}
+				if wantSHA != "" {
+					gotSHA, err := fileSHA256(partPath)
+					if err != nil || gotSHA != wantSHA {
+						return bm, protocol.NewError(protocol.ErrChecksumMismatch)
+					}
+				}
+			}
+			if err := os.Rename(partPath, opts.SavePath); err != nil {
+				return nil, err
+			}
+			return bm, nil
+		case protocol.FrameTransferErr:
+			var pe protocol.ProtocolError
+			_ = json.Unmarshal(fr.Payload, &pe)
+			return bm, &pe
+		}
+	}
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}

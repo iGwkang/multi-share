@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=multi-share
+Comment=跨平台 P2P 与自部署文件/文本分享客户端
+Exec=multi_share_gui %u
+Icon=multi-share
+Terminal=false
+Type=Application
+Categories=Network;FileTransfer;
+MimeType=x-scheme-handler/multishare;

@@ -1,0 +1,2050 @@
+package core
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/multi-share/multi-share/internal/crypto"
+	"github.com/multi-share/multi-share/internal/storage/clientdb"
+	"github.com/multi-share/multi-share/internal/transport/lan"
+	trelay "github.com/multi-share/multi-share/internal/transport/relay"
+	"github.com/multi-share/multi-share/internal/transport/transfer"
+	"github.com/multi-share/multi-share/internal/transport/webrtc"
+	"github.com/multi-share/multi-share/pkg/protocol"
+)
+
+const Version = "0.1.0"
+
+// Options 控制 Engine 的初始化选项。
+type Options struct {
+	DataDir    string
+	Nickname   string
+	Platform   string
+	DisableLAN bool
+	DisableP2P bool // 供集成测试模拟 P2P 失败以验证中转与报错分支
+}
+
+// Event 为向 GUI SSE 或 CLI 推送的内部实时事件。
+type Event struct {
+	Type string `json:"type"`
+	TS   int64  `json:"ts"`
+	Data any    `json:"data"`
+}
+
+// PublishOptions 为创建分享的完整参数。
+type PublishOptions struct {
+	Kind                 string   `json:"kind"` // file | multi_file | folder | text
+	Paths                []string `json:"paths,omitempty"`
+	Text                 string   `json:"text,omitempty"`
+	Title                string   `json:"title,omitempty"`
+	TTLPreset            string   `json:"ttl_preset"` // 1d | 3d | 7d | 30d | never
+	VisibilityMode       string   `json:"visibility_mode"`
+	Domains              []string `json:"domains,omitempty"`   // selected_domains 时填写，支持 "domain" 或 "serverID::domain"
+	ServerIDs            []string `json:"server_ids,omitempty"` // link_only 时可选限定服务端
+	E2EE                 bool     `json:"e2ee"`
+	Passcode             string   `json:"passcode,omitempty"`
+	RequireDomainAuth    bool     `json:"require_domain_auth"`
+	AuthDomainName       string   `json:"auth_domain_name,omitempty"`
+	MaxDownloads         *int     `json:"max_downloads,omitempty"`
+	PublicProfileVisible bool     `json:"public_profile_visible"`
+}
+
+// PublishResult 为发布后的本地分享信息与多服务端 URL 列表。
+type PublishResult struct {
+	ShareID    string              `json:"share_id"`
+	Title      string              `json:"title"`
+	Kind       string              `json:"kind"`
+	TotalSize  int64               `json:"total_size"`
+	TextCached bool                `json:"text_cached"`
+	URLs       []protocol.ShareURL `json:"urls"`
+	Warnings   []string            `json:"warnings,omitempty"`
+}
+
+// LinkInspection 为 InspectLink 的预览结果。
+type LinkInspection struct {
+	RawURL        string                    `json:"raw_url"`
+	ServerBaseURL string                    `json:"server_base_url"`
+	ShareToken    string                    `json:"share_token"`
+	HasHashKey    bool                      `json:"has_hash_key"`
+	Meta          *protocol.PublicShareResp `json:"meta,omitempty"`
+	DecryptedName string                    `json:"decrypted_name,omitempty"`
+	EstimatedPath string                    `json:"estimated_path"` // lan | webrtc | relay | text_cache | unavailable
+}
+
+// Engine 为 GUI（受管子进程/gomobile）与独立 CLI 共用的核心引擎。
+type Engine struct {
+	dataDir      string
+	platform     string
+	nickname     string
+	nodeID       string
+	profileToken string
+	pub          ed25519.PublicKey
+	priv         ed25519.PrivateKey
+	keyBox       *crypto.LocalKeyBox
+	db           *clientdb.DB
+
+	disableLAN bool
+	disableP2P bool
+
+	mu        sync.RWMutex
+	servers   map[string]*ServerConn
+	rtcPeers  map[string]*webrtc.PeerConn // sessionID -> PeerConn
+	listeners []chan Event
+	lanSrv    *lan.Server
+	lanOpen   bool
+	lanPin    string
+	ctx       context.Context
+	cancel    context.CancelFunc
+}
+
+type sourceFileMeta struct {
+	Path  string `json:"path"`
+	Name  string `json:"name"`
+	Size  int64  `json:"size"`
+	MTime int64  `json:"mtime"`
+}
+
+// New 打开数据目录并初始化/加载节点身份（GUI 与 CLI 使用各自独立目录，互不干扰）。
+func New(opts Options) (*Engine, error) {
+	if opts.DataDir == "" {
+		return nil, errors.New("dataDir 不能为空")
+	}
+	kb, err := crypto.OpenOrCreateLocalKeyBox(opts.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	db, err := clientdb.Open(filepath.Join(opts.DataDir, "client.db"))
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.Background()
+	idRec, err := db.GetIdentity(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	var pub ed25519.PublicKey
+	var priv ed25519.PrivateKey
+	var nodeID, profileToken, nick string
+	if idRec == nil {
+		pub, priv, nodeID, err = crypto.GenerateIdentity()
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		profileToken, err = crypto.RandomToken(18)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		nick = opts.Nickname
+		if nick == "" {
+			if hn, e := os.Hostname(); e == nil && hn != "" {
+				nick = hn
+			} else {
+				nick = "device-" + nodeID[:6]
+			}
+		}
+		privEnc, err := kb.Seal(priv)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		if err := db.SaveIdentity(ctx, &clientdb.IdentityRecord{
+			NodeID:             nodeID,
+			PublicKey:          base64.RawURLEncoding.EncodeToString(pub),
+			PrivateKeyEnc:      privEnc,
+			Nickname:           nick,
+			PublicProfileToken: profileToken,
+			CreatedAt:          time.Now().UnixMilli(),
+		}); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	} else {
+		pb, _ := base64.RawURLEncoding.DecodeString(idRec.PublicKey)
+		pub = ed25519.PublicKey(pb)
+		privRaw, err := kb.Open(idRec.PrivateKeyEnc)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("解密本地私钥失败: %w", err)
+		}
+		priv = ed25519.PrivateKey(privRaw)
+		nodeID = idRec.NodeID
+		profileToken = idRec.PublicProfileToken
+		nick = idRec.Nickname
+		if opts.Nickname != "" && opts.Nickname != nick {
+			nick = opts.Nickname
+			idRec.Nickname = nick
+			_ = db.SaveIdentity(ctx, idRec)
+		}
+	}
+	platform := opts.Platform
+	if platform == "" {
+		platform = runtime.GOOS + "/" + runtime.GOARCH
+	}
+	engCtx, cancel := context.WithCancel(context.Background())
+	e := &Engine{
+		dataDir:      opts.DataDir,
+		platform:     platform,
+		nickname:     nick,
+		nodeID:       nodeID,
+		profileToken: profileToken,
+		pub:          pub,
+		priv:         priv,
+		keyBox:       kb,
+		db:           db,
+		disableLAN:   opts.DisableLAN,
+		disableP2P:   opts.DisableP2P,
+		servers:      make(map[string]*ServerConn),
+		rtcPeers:     make(map[string]*webrtc.PeerConn),
+		ctx:          engCtx,
+		cancel:       cancel,
+	}
+	return e, nil
+}
+
+func (e *Engine) NodeID() string             { return e.nodeID }
+func (e *Engine) PublicProfileToken() string { return e.profileToken }
+func (e *Engine) Nickname() string           { return e.nickname }
+func (e *Engine) DB() *clientdb.DB           { return e.db }
+
+// SetNickname 更新设备昵称并持久化至本地 SQLite。
+func (e *Engine) SetNickname(ctx context.Context, nick string) error {
+	nick = strings.TrimSpace(nick)
+	if nick == "" {
+		return protocol.NewError(protocol.ErrBadRequest, "设备昵称不能为空")
+	}
+	idRec, err := e.db.GetIdentity(ctx)
+	if err != nil || idRec == nil {
+		return err
+	}
+	idRec.Nickname = nick
+	if err := e.db.SaveIdentity(ctx, idRec); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.nickname = nick
+	e.mu.Unlock()
+	e.emit("settings.updated", map[string]any{"nickname": nick})
+	return nil
+}
+
+// Subscribe 订阅实时事件通道（供 SSE / TUI）。
+func (e *Engine) Subscribe() chan Event {
+	ch := make(chan Event, 64)
+	e.mu.Lock()
+	e.listeners = append(e.listeners, ch)
+	e.mu.Unlock()
+	return ch
+}
+
+// Unsubscribe 取消事件订阅。
+func (e *Engine) Unsubscribe(ch chan Event) {
+	e.mu.Lock()
+	for i, c := range e.listeners {
+		if c == ch {
+			e.listeners = append(e.listeners[:i], e.listeners[i+1:]...)
+			close(c)
+			break
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) emit(typ string, data any) {
+	evt := Event{Type: typ, TS: time.Now().UnixMilli(), Data: data}
+	e.mu.RLock()
+	subs := make([]chan Event, len(e.listeners))
+	copy(subs, e.listeners)
+	e.mu.RUnlock()
+	for _, ch := range subs {
+		select {
+		case ch <- evt:
+		default:
+		}
+	}
+}
+
+// Start 加载已保存的服务端并启动重连循环与默认 LAN 匿名加速服务。
+func (e *Engine) Start() error {
+	srvs, err := e.db.ListServers(e.ctx)
+	if err != nil {
+		return err
+	}
+	for _, s := range srvs {
+		if !s.Enabled {
+			continue
+		}
+		sc := e.buildServerConn(s)
+		e.mu.Lock()
+		e.servers[s.ServerID] = sc
+		e.mu.Unlock()
+		sc.Start(e.ctx)
+	}
+	if !e.disableLAN {
+		_ = e.restartLANServer(false, "", false)
+	}
+	return nil
+}
+
+// Close 优雅退出全部连接、LAN 服务与数据库。
+func (e *Engine) Close() error {
+	e.cancel()
+	e.mu.Lock()
+	srvs := make([]*ServerConn, 0, len(e.servers))
+	for _, sc := range e.servers {
+		srvs = append(srvs, sc)
+	}
+	ls := e.lanSrv
+	e.lanSrv = nil
+	e.mu.Unlock()
+	for _, sc := range srvs {
+		sc.Stop()
+	}
+	if ls != nil {
+		_ = ls.Close()
+	}
+	return e.db.Close()
+}
+
+func (e *Engine) buildServerConn(rec clientdb.ServerRecord) *ServerConn {
+	tok := ""
+	if len(rec.ServerTokenEnc) > 0 {
+		if b, err := e.keyBox.Open(rec.ServerTokenEnc); err == nil {
+			tok = string(b)
+		}
+	}
+	var caps protocol.ServerCapabilities
+	_ = json.Unmarshal([]byte(rec.CapabilitiesJSON), &caps)
+	origin, _ := crypto.CanonicalServerOrigin(rec.BaseURL)
+	return &ServerConn{
+		engine:        e,
+		serverID:      rec.ServerID,
+		name:          rec.Name,
+		baseURL:       strings.TrimRight(rec.BaseURL, "/"),
+		serverTok:     tok,
+		origin:        origin,
+		caps:          caps,
+		pending:       make(map[string]chan *protocol.Envelope),
+		joinedDomains: make(map[string]*domainRuntime),
+	}
+}
+
+// AddServer 添加服务端并立即建立控制面连接。
+func (e *Engine) AddServer(ctx context.Context, rawURL, name, token string) (*clientdb.ServerRecord, error) {
+	origin, err := crypto.CanonicalServerOrigin(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if name == "" {
+		u, _ := url.Parse(origin)
+		name = u.Host
+	}
+	var tokEnc []byte
+	if token != "" {
+		tokEnc, err = e.keyBox.Seal([]byte(token))
+		if err != nil {
+			return nil, err
+		}
+	}
+	rec := &clientdb.ServerRecord{
+		ServerID:         newID(),
+		Name:             name,
+		BaseURL:          origin,
+		ServerTokenEnc:   tokEnc,
+		Enabled:          true,
+		CapabilitiesJSON: "{}",
+		CreatedAt:        time.Now().UnixMilli(),
+	}
+	if err := e.db.SaveServer(ctx, rec); err != nil {
+		return nil, err
+	}
+	sc := e.buildServerConn(*rec)
+	e.mu.Lock()
+	e.servers[rec.ServerID] = sc
+	e.mu.Unlock()
+	sc.Start(e.ctx)
+	return rec, nil
+}
+
+// RemoveServer 断开并删除服务端。
+func (e *Engine) RemoveServer(ctx context.Context, idOrName string) error {
+	e.mu.Lock()
+	for id, sc := range e.servers {
+		if id == idOrName || sc.name == idOrName {
+			sc.Stop()
+			delete(e.servers, id)
+		}
+	}
+	e.mu.Unlock()
+	return e.db.DeleteServer(ctx, idOrName)
+}
+
+// ResolveServer 根据 ID 或别名查找在线连接；为空时返回唯一/首个已连服务端。
+func (e *Engine) ResolveServer(idOrName string) (*ServerConn, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if idOrName == "" {
+		for _, sc := range e.servers {
+			return sc, nil
+		}
+		return nil, errors.New("尚未添加任何服务端")
+	}
+	for id, sc := range e.servers {
+		if id == idOrName || sc.name == idOrName || sc.baseURL == strings.TrimRight(idOrName, "/") {
+			return sc, nil
+		}
+	}
+	return nil, fmt.Errorf("未找到服务端: %s", idOrName)
+}
+
+// ServerStatusView 汇总单个服务端状态。
+type ServerStatusView struct {
+	ServerID     string                      `json:"server_id"`
+	Name         string                      `json:"name"`
+	BaseURL      string                      `json:"base_url"`
+	Connected    bool                        `json:"connected"`
+	Capabilities protocol.ServerCapabilities `json:"capabilities"`
+	Domains      []string                    `json:"domains"`
+}
+
+func (e *Engine) ListServerStatuses() []ServerStatusView {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]ServerStatusView, 0, len(e.servers))
+	for _, sc := range e.servers {
+		sc.mu.RLock()
+		ds := make([]string, 0, len(sc.joinedDomains))
+		for dn := range sc.joinedDomains {
+			ds = append(ds, dn)
+		}
+		out = append(out, ServerStatusView{
+			ServerID:     sc.serverID,
+			Name:         sc.name,
+			BaseURL:      sc.baseURL,
+			Connected:    sc.IsConnected(),
+			Capabilities: sc.caps,
+			Domains:      ds,
+		})
+		sc.mu.RUnlock()
+	}
+	return out
+}
+
+// WaitServerConnected 辅助方法：等待指定服务端完成首次握手。
+func (e *Engine) WaitServerConnected(ctx context.Context, serverID string) error {
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	t := time.NewTicker(50 * time.Millisecond)
+	defer t.Stop()
+	for {
+		e.mu.RLock()
+		sc := e.servers[serverID]
+		e.mu.RUnlock()
+		if sc != nil && sc.IsConnected() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return protocol.NewError(protocol.ErrPublisherOffline, "连接服务端超时")
+		case <-t.C:
+		}
+	}
+}
+
+func (e *Engine) onServerReconnected(ctx context.Context, sc *ServerConn) {
+	// 1. 自动重放已保存域
+	jds, _ := e.db.ListJoinedDomains(ctx, sc.serverID)
+	for _, jd := range jds {
+		if !jd.AutoJoin {
+			continue
+		}
+		var ak, ek []byte
+		if len(jd.AuthKeyEnc) > 0 {
+			ak, _ = e.keyBox.Open(jd.AuthKeyEnc)
+		}
+		if len(jd.E2EEKeyEnc) > 0 {
+			ek, _ = e.keyBox.Open(jd.E2EEKeyEnc)
+		}
+		_, _ = e.sendDomainJoin(ctx, sc, jd.DomainName, jd.HasPassword, ak, ek)
+	}
+	// 2. 执行两阶段 share.sync 对账
+	_ = e.syncSharesForServer(ctx, sc)
+}
+
+func (e *Engine) sendDomainJoin(ctx context.Context, sc *ServerConn, domainName string, hasPwd bool, authKey, e2eeKey []byte) (*protocol.DomainJoinResp, error) {
+	authB64 := ""
+	if hasPwd {
+		authB64 = base64.RawURLEncoding.EncodeToString(authKey)
+	}
+	env, err := sc.Call(ctx, protocol.MsgDomainJoin, protocol.DomainJoinReq{
+		DomainName:    domainName,
+		HasPassword:   hasPwd,
+		DomainAuthKey: authB64,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var resp protocol.DomainJoinResp
+	if err := json.Unmarshal(env.Payload, &resp); err != nil {
+		return nil, err
+	}
+	dr := &domainRuntime{
+		domainName:  resp.DomainName,
+		hasPassword: resp.HasPassword,
+		authKey:     authKey,
+		e2eeKey:     e2eeKey,
+		peers:       make(map[string]protocol.PeerInfo),
+		shares:      make(map[string]protocol.DomainShareView),
+	}
+	for _, p := range resp.Peers {
+		dr.peers[p.NodeID] = p
+	}
+	for _, sh := range resp.Shares {
+		dr.shares[sh.ShareID] = sh
+	}
+	sc.mu.Lock()
+	sc.joinedDomains[resp.DomainName] = dr
+	sc.mu.Unlock()
+	return &resp, nil
+}
+
+// JoinDomain 加入或首次创建域（password 为空表示无密码域）。
+func (e *Engine) JoinDomain(ctx context.Context, serverRef, rawDomain, password string) (*protocol.DomainJoinResp, error) {
+	sc, err := e.ResolveServer(serverRef)
+	if err != nil {
+		return nil, err
+	}
+	name, err := protocol.NormalizeAndValidateDomain(rawDomain)
+	if err != nil {
+		return nil, err
+	}
+	hasPwd := password != ""
+	var ak, ek []byte
+	if hasPwd {
+		ak, ek, err = crypto.DeriveDomainKeys(sc.CanonicalOrigin(), name, password)
+		if err != nil {
+			return nil, err
+		}
+	}
+	resp, err := e.sendDomainJoin(ctx, sc, name, hasPwd, ak, ek)
+	if err != nil {
+		return nil, err
+	}
+	var akEnc, ekEnc []byte
+	if hasPwd {
+		akEnc, _ = e.keyBox.Seal(ak)
+		ekEnc, _ = e.keyBox.Seal(ek)
+	}
+	now := time.Now().UnixMilli()
+	_ = e.db.SaveJoinedDomain(ctx, &clientdb.JoinedDomainRecord{
+		ServerID:     sc.serverID,
+		DomainName:   name,
+		HasPassword:  hasPwd,
+		AuthKeyEnc:   akEnc,
+		E2EEKeyEnc:   ekEnc,
+		AutoJoin:     true,
+		LastJoinedAt: &now,
+	})
+	// 加域后同步更新该服务端上所有 all_domains 活跃分享
+	e.syncAllDomainsSharesOnServer(ctx, sc)
+	if !e.disableLAN && !e.lanOpen {
+		_ = e.restartLANServer(false, "", false)
+	}
+	return resp, nil
+}
+
+// LeaveDomain 退出域并更新 all_domains 分享绑定集合。
+func (e *Engine) LeaveDomain(ctx context.Context, serverRef, domainName string) error {
+	sc, err := e.ResolveServer(serverRef)
+	if err != nil {
+		return err
+	}
+	if sc.IsConnected() {
+		_, _ = sc.Call(ctx, protocol.MsgDomainLeave, protocol.DomainLeaveReq{DomainName: domainName})
+	}
+	sc.mu.Lock()
+	delete(sc.joinedDomains, domainName)
+	sc.mu.Unlock()
+	if err := e.db.DeleteJoinedDomain(ctx, sc.serverID, domainName); err != nil {
+		return err
+	}
+	e.syncAllDomainsSharesOnServer(ctx, sc)
+	return nil
+}
+
+// DomainView 用于 CLI/TUI/GUI 展示已加入域及其在线节点与可见分享。
+type DomainView struct {
+	ServerID    string                     `json:"server_id"`
+	ServerName  string                     `json:"server_name"`
+	DomainName  string                     `json:"domain_name"`
+	HasPassword bool                       `json:"has_password"`
+	Peers       []protocol.PeerInfo        `json:"peers"`
+	Shares      []protocol.DomainShareView `json:"shares"`
+}
+
+func (e *Engine) ListDomainViews() []DomainView {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var out []DomainView
+	for _, sc := range e.servers {
+		sc.mu.RLock()
+		for _, dr := range sc.joinedDomains {
+			peers := make([]protocol.PeerInfo, 0, len(dr.peers))
+			for _, p := range dr.peers {
+				peers = append(peers, p)
+			}
+			shares := make([]protocol.DomainShareView, 0, len(dr.shares))
+			for _, s := range dr.shares {
+				shares = append(shares, s)
+			}
+			out = append(out, DomainView{
+				ServerID:    sc.serverID,
+				ServerName:  sc.name,
+				DomainName:  dr.domainName,
+				HasPassword: dr.hasPassword,
+				Peers:       peers,
+				Shares:      shares,
+			})
+		}
+		sc.mu.RUnlock()
+	}
+	return out
+}
+
+// syncAllDomainsSharesOnServer 在加域/退域后自动更新 all_domains 活跃分享。
+func (e *Engine) syncAllDomainsSharesOnServer(ctx context.Context, sc *ServerConn) {
+	if !sc.IsConnected() {
+		return
+	}
+	shares, err := e.db.ListLocalShares(ctx, "active")
+	if err != nil {
+		return
+	}
+	for _, sh := range shares {
+		if sh.VisibilityMode != protocol.VisibilityAllDomains {
+			continue
+		}
+		domains, wrappedKeys, warnings := e.collectServerDomains(sc, sh.ShareID, sh.E2EEEnabled, sh.E2EEKeyEnc)
+		for _, w := range warnings {
+			e.emit("share.warning", map[string]any{"share_id": sh.ShareID, "message": w})
+		}
+		if len(domains) == 0 {
+			continue
+		}
+		var passcodePtr *string
+		if len(sh.PasscodeEnc) > 0 {
+			if p, err := e.keyBox.Open(sh.PasscodeEnc); err == nil {
+				ps := string(p)
+				passcodePtr = &ps
+			}
+		}
+		_, _ = sc.Call(ctx, protocol.MsgShareUpdate, protocol.ShareUpdateReq{
+			ShareID:              sh.ShareID,
+			Title:                sh.Title,
+			VisibilityMode:       sh.VisibilityMode,
+			Domains:              domains,
+			DomainWrappedKeys:    wrappedKeys,
+			PublicProfileVisible: sh.PublicProfileVisible,
+			Passcode:             passcodePtr,
+			RequireDomainAuth:    sh.RequireDomainAuth,
+			AuthDomainName:       sh.AuthDomainName,
+			MaxDownloads:         sh.MaxDownloads,
+			UpdatedAt:            time.Now().UnixMilli(),
+		})
+	}
+}
+
+func (e *Engine) collectServerDomains(sc *ServerConn, shareID string, e2ee bool, contentKeyEnc []byte) ([]string, map[string]string, []string) {
+	var contentKey []byte
+	if e2ee && len(contentKeyEnc) > 0 {
+		contentKey, _ = e.keyBox.Open(contentKeyEnc)
+	}
+	var domains []string
+	var warnings []string
+	wrapped := make(map[string]string)
+	sc.mu.RLock()
+	for dn, dr := range sc.joinedDomains {
+		if e2ee && !dr.hasPassword {
+			warnings = append(warnings, fmt.Sprintf("域「%s」未设置密码，已自动跳过 E2EE 同步", dn))
+			continue
+		}
+		domains = append(domains, dn)
+		if e2ee && len(contentKey) == 32 && len(dr.e2eeKey) == 32 {
+			if wk, err := crypto.WrapDomainKey(dr.e2eeKey, contentKey, shareID, dn); err == nil {
+				wrapped[dn] = wk
+			}
+		}
+	}
+	sc.mu.RUnlock()
+	return domains, wrapped, warnings
+}
+
+// syncSharesForServer 执行两阶段 share.sync 对账。
+func (e *Engine) syncSharesForServer(ctx context.Context, sc *ServerConn) error {
+	shares, err := e.db.ListLocalShares(ctx, "active")
+	if err != nil {
+		return err
+	}
+	items := make([]protocol.ShareSyncItem, 0, len(shares))
+	byID := make(map[string]clientdb.LocalShareRecord, len(shares))
+	for _, sh := range shares {
+		byID[sh.ShareID] = sh
+		targets, _ := e.db.ListShareTargets(ctx, sh.ShareID)
+		bound := false
+		var ds []string
+		for _, t := range targets {
+			if t.ServerID == sc.serverID {
+				bound = true
+				if t.DomainName != "" {
+					ds = append(ds, t.DomainName)
+				}
+			}
+		}
+		if !bound {
+			continue
+		}
+		items = append(items, protocol.ShareSyncItem{ShareID: sh.ShareID, UpdatedAt: sh.UpdatedAt, Domains: ds})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	env, err := sc.Call(ctx, protocol.MsgShareSync, protocol.ShareSyncReq{Items: items, Final: true})
+	if err != nil {
+		return err
+	}
+	var resp protocol.ShareSyncResp
+	if err := json.Unmarshal(env.Payload, &resp); err != nil {
+		return err
+	}
+	for _, id := range resp.MissingShareIDs {
+		if sh, ok := byID[id]; ok {
+			_, _, _ = e.publishRecordToServer(ctx, sc, &sh, nil)
+		}
+	}
+	for _, id := range resp.OutdatedShareIDs {
+		if sh, ok := byID[id]; ok {
+			_, _, _ = e.publishRecordToServer(ctx, sc, &sh, nil)
+		}
+	}
+	for _, id := range resp.ReviveShareIDs {
+		if sh, ok := byID[id]; ok {
+			_, _ = sc.Call(ctx, protocol.MsgShareRenew, protocol.ShareRenewReq{
+				ShareID:   sh.ShareID,
+				TTLPreset: sh.TTLPreset,
+				ExpiresAt: sh.ExpiresAt,
+				UpdatedAt: sh.UpdatedAt,
+			})
+		}
+	}
+	return nil
+}
+
+// PublishShare 扫描本地内容并在多服务端批量发布生成 ShareURL。
+func (e *Engine) PublishShare(ctx context.Context, opts PublishOptions) (*PublishResult, error) {
+	if !protocol.ValidateKind(opts.Kind) {
+		return nil, protocol.NewError(protocol.ErrBadRequest, "无效的分享类型")
+	}
+	if opts.VisibilityMode == "" {
+		opts.VisibilityMode = protocol.VisibilityAllDomains
+	}
+	if !protocol.ValidateVisibility(opts.VisibilityMode) {
+		return nil, protocol.NewError(protocol.ErrBadRequest, "无效的可见范围")
+	}
+
+	now := time.Now()
+	nowMs := now.UnixMilli()
+	shareID := newID()
+
+	var sources []sourceFileMeta
+	var manifest protocol.Manifest
+	var totalSize int64
+	var fileCount int
+	var title string
+	var plainSHA string
+	var textPtr *string
+
+	if opts.Kind == protocol.KindText {
+		rawText := []byte(opts.Text)
+		totalSize = int64(len(rawText))
+		fileCount = 1
+		plainSHA = crypto.SHA256Hex(rawText)
+		t := opts.Title
+		if t == "" {
+			t = "文本分享"
+		}
+		title = t
+		textStr := opts.Text
+		textPtr = &textStr
+		manifest = protocol.Manifest{
+			Title:   title,
+			SHA256:  plainSHA,
+			Entries: []protocol.ManifestEntry{{Index: 0, Path: title + ".txt", Size: totalSize, Mime: "text/plain; charset=utf-8", SHA256: plainSHA}},
+		}
+	} else {
+		var err error
+		sources, manifest, totalSize, plainSHA, err = scanLocalPaths(opts.Paths)
+		if err != nil {
+			return nil, err
+		}
+		fileCount = len(sources)
+		title = opts.Title
+		if title == "" {
+			if len(opts.Paths) == 1 {
+				title = filepath.Base(opts.Paths[0])
+			} else {
+				title = fmt.Sprintf("%d 个文件", fileCount)
+			}
+		}
+		manifest.Title = title
+		if fileCount == 1 {
+			manifest.SHA256 = plainSHA
+		}
+	}
+
+	// 决定目标服务端
+	targetServers := e.selectTargetServers(opts.ServerIDs)
+	if len(targetServers) == 0 {
+		return nil, errors.New("没有可用的已配置服务端")
+	}
+
+	// 提前执行跨端前置校验（无密域 E2EE 与个人主页谓词）
+	for _, sc := range targetServers {
+		if opts.VisibilityMode == protocol.VisibilityLinkOnly {
+			if opts.PublicProfileVisible {
+				return nil, protocol.NewError(protocol.ErrPublicProfileNotAllowed)
+			}
+			continue
+		}
+		domains := e.pickDomainsForServer(sc, opts)
+		for _, dn := range domains {
+			sc.mu.RLock()
+			dr := sc.joinedDomains[dn]
+			sc.mu.RUnlock()
+			if dr == nil {
+				return nil, protocol.NewError(protocol.ErrDomainNotJoined, "尚未加入域: "+dn)
+			}
+			if opts.E2EE && !dr.hasPassword {
+				return nil, protocol.NewError(protocol.ErrE2EERequiresDomainPwd)
+			}
+			if opts.PublicProfileVisible && (opts.E2EE || opts.RequireDomainAuth || dr.hasPassword) {
+				return nil, protocol.NewError(protocol.ErrPublicProfileNotAllowed)
+			}
+		}
+	}
+
+	var contentKey []byte
+	var contentKeyEnc []byte
+	var err error
+	if opts.E2EE {
+		contentKey, err = crypto.RandomBytes(32)
+		if err != nil {
+			return nil, err
+		}
+		contentKeyEnc, err = e.keyBox.Seal(contentKey)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var passcodeEnc []byte
+	if opts.Passcode != "" {
+		passcodeEnc, err = e.keyBox.Seal([]byte(opts.Passcode))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if opts.TTLPreset == "" {
+		opts.TTLPreset = "7d"
+	}
+	expiresAt := protocol.ComputeExpiresAt(opts.TTLPreset, now)
+	srcJSON, _ := json.Marshal(sources)
+	manJSON, _ := json.Marshal(manifest)
+
+	rec := &clientdb.LocalShareRecord{
+		ShareID:              shareID,
+		Kind:                 opts.Kind,
+		Title:                title,
+		SourcePathsJSON:      string(srcJSON),
+		TextContent:          textPtr,
+		TotalSize:            totalSize,
+		FileCount:            fileCount,
+		SHA256:               plainSHA,
+		ManifestJSON:         string(manJSON),
+		VisibilityMode:       opts.VisibilityMode,
+		PublicProfileVisible: opts.PublicProfileVisible,
+		E2EEEnabled:          opts.E2EE,
+		E2EEKeyEnc:           contentKeyEnc,
+		PasscodeEnc:          passcodeEnc,
+		RequireDomainAuth:    opts.RequireDomainAuth,
+		AuthDomainName:       opts.AuthDomainName,
+		MaxDownloads:         opts.MaxDownloads,
+		TTLPreset:            opts.TTLPreset,
+		Status:               "active",
+		CreatedAt:            nowMs,
+		UpdatedAt:            nowMs,
+		ExpiresAt:            expiresAt,
+	}
+	if err := e.db.SaveLocalShare(ctx, rec); err != nil {
+		return nil, err
+	}
+
+	res := &PublishResult{
+		ShareID:   shareID,
+		Title:     title,
+		Kind:      opts.Kind,
+		TotalSize: totalSize,
+	}
+	for _, sc := range targetServers {
+		var explicitDomains []string
+		if opts.VisibilityMode == protocol.VisibilitySelectedDomains {
+			explicitDomains = e.pickDomainsForServer(sc, opts)
+		}
+		su, cached, err := e.publishRecordToServer(ctx, sc, rec, explicitDomains)
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("服务端「%s」发布失败: %v", sc.name, err))
+			continue
+		}
+		if cached {
+			res.TextCached = true
+		}
+		res.URLs = append(res.URLs, *su)
+	}
+	return res, nil
+}
+
+func (e *Engine) selectTargetServers(ids []string) []*ServerConn {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if len(ids) == 0 {
+		out := make([]*ServerConn, 0, len(e.servers))
+		for _, sc := range e.servers {
+			out = append(out, sc)
+		}
+		return out
+	}
+	var out []*ServerConn
+	for _, ref := range ids {
+		for id, sc := range e.servers {
+			if id == ref || sc.name == ref {
+				out = append(out, sc)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (e *Engine) pickDomainsForServer(sc *ServerConn, opts PublishOptions) []string {
+	if opts.VisibilityMode == protocol.VisibilityAllDomains {
+		sc.mu.RLock()
+		defer sc.mu.RUnlock()
+		out := make([]string, 0, len(sc.joinedDomains))
+		for dn := range sc.joinedDomains {
+			out = append(out, dn)
+		}
+		return out
+	}
+	var out []string
+	for _, d := range opts.Domains {
+		if strings.Contains(d, "::") {
+			parts := strings.SplitN(d, "::", 2)
+			if parts[0] == sc.serverID || parts[0] == sc.name {
+				out = append(out, parts[1])
+			}
+		} else {
+			sc.mu.RLock()
+			_, ok := sc.joinedDomains[d]
+			sc.mu.RUnlock()
+			if ok {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+func (e *Engine) publishRecordToServer(ctx context.Context, sc *ServerConn, rec *clientdb.LocalShareRecord, explicitDomains []string) (*protocol.ShareURL, bool, error) {
+	var manifest protocol.Manifest
+	_ = json.Unmarshal([]byte(rec.ManifestJSON), &manifest)
+
+	var contentKey []byte
+	var encManifest string
+	wrapped := make(map[string]string)
+	var domains []string
+	if rec.VisibilityMode == protocol.VisibilitySelectedDomains && len(explicitDomains) > 0 {
+		domains = explicitDomains
+	} else if rec.VisibilityMode != protocol.VisibilityLinkOnly {
+		sc.mu.RLock()
+		for dn := range sc.joinedDomains {
+			domains = append(domains, dn)
+		}
+		sc.mu.RUnlock()
+	}
+
+	if rec.E2EEEnabled {
+		var err error
+		contentKey, err = e.keyBox.Open(rec.E2EEKeyEnc)
+		if err != nil {
+			return nil, false, err
+		}
+		encManifest, err = crypto.EncryptManifest(contentKey, rec.ShareID, &manifest)
+		if err != nil {
+			return nil, false, err
+		}
+		sc.mu.RLock()
+		for _, dn := range domains {
+			dr := sc.joinedDomains[dn]
+			if dr != nil && len(dr.e2eeKey) == 32 {
+				wk, err := crypto.WrapDomainKey(dr.e2eeKey, contentKey, rec.ShareID, dn)
+				if err == nil {
+					wrapped[dn] = wk
+				}
+			}
+		}
+		sc.mu.RUnlock()
+	}
+
+	passcode := ""
+	if len(rec.PasscodeEnc) > 0 {
+		if b, err := e.keyBox.Open(rec.PasscodeEnc); err == nil {
+			passcode = string(b)
+		}
+	}
+
+	var tp *protocol.TextPayload
+	if rec.Kind == protocol.KindText && rec.TextContent != nil && sc.Capabilities().TextCacheEnabled {
+		plainBytes := []byte(*rec.TextContent)
+		mimeType := "text/plain; charset=utf-8"
+		isEnc := false
+		if rec.E2EEEnabled {
+			enc, err := crypto.EncryptText(contentKey, rec.ShareID, mimeType, plainBytes)
+			if err != nil {
+				return nil, false, err
+			}
+			plainBytes = enc
+			isEnc = true
+		}
+		if sc.Capabilities().TextCacheMaxBytes == 0 || int64(len(plainBytes)) <= sc.Capabilities().TextCacheMaxBytes {
+			tp = &protocol.TextPayload{
+				ContentBase64: base64.StdEncoding.EncodeToString(plainBytes),
+				MimeType:      mimeType,
+				IsEncrypted:   isEnc,
+			}
+		}
+	}
+
+	req := protocol.SharePublishReq{
+		ShareID:              rec.ShareID,
+		Kind:                 rec.Kind,
+		Title:                rec.Title,
+		TotalSize:            rec.TotalSize,
+		FileCount:            rec.FileCount,
+		SHA256:               rec.SHA256,
+		Manifest:             &manifest,
+		VisibilityMode:       rec.VisibilityMode,
+		Domains:              domains,
+		PublicProfileVisible: rec.PublicProfileVisible,
+		E2EEEnabled:          rec.E2EEEnabled,
+		EncryptedManifest:    encManifest,
+		DomainWrappedKeys:    wrapped,
+		Passcode:             passcode,
+		RequireDomainAuth:    rec.RequireDomainAuth,
+		AuthDomainName:       rec.AuthDomainName,
+		MaxDownloads:         rec.MaxDownloads,
+		TTLPreset:            rec.TTLPreset,
+		ExpiresAt:            rec.ExpiresAt,
+		UpdatedAt:            rec.UpdatedAt,
+		TextPayload:          tp,
+	}
+	if rec.E2EEEnabled {
+		req.Title = ""
+		req.SHA256 = ""
+		req.Manifest = nil
+	}
+	env, err := sc.Call(ctx, protocol.MsgSharePublish, req)
+	if err != nil {
+		return nil, false, err
+	}
+	var resp protocol.SharePublishResp
+	if err := json.Unmarshal(env.Payload, &resp); err != nil {
+		return nil, false, err
+	}
+	fullURL := resp.ShareBaseURL
+	if rec.E2EEEnabled && len(contentKey) == 32 {
+		fullURL = fullURL + "#k=" + base64.RawURLEncoding.EncodeToString(contentKey)
+	}
+	nowMs := time.Now().UnixMilli()
+	if rec.VisibilityMode == protocol.VisibilityLinkOnly || len(domains) == 0 {
+		_ = e.db.SaveShareTarget(ctx, &clientdb.ShareTargetRecord{
+			ShareID: rec.ShareID, ServerID: sc.serverID, DomainName: "",
+			ShareToken: resp.ShareToken, ShareBaseURL: resp.ShareBaseURL, ShareURL: fullURL,
+			SyncState: "synced", UpdatedAt: nowMs,
+		})
+	} else {
+		for _, dn := range domains {
+			_ = e.db.SaveShareTarget(ctx, &clientdb.ShareTargetRecord{
+				ShareID: rec.ShareID, ServerID: sc.serverID, DomainName: dn,
+				ShareToken: resp.ShareToken, ShareBaseURL: resp.ShareBaseURL, ShareURL: fullURL,
+				SyncState: "synced", UpdatedAt: nowMs,
+			})
+		}
+	}
+	return &protocol.ShareURL{
+		ServerID:     sc.serverID,
+		ServerName:   sc.name,
+		ShareToken:   resp.ShareToken,
+		ShareBaseURL: resp.ShareBaseURL,
+		ShareURL:     fullURL,
+	}, resp.TextCached, nil
+}
+
+// RenewShare 原地续期墓碑（保留原 share_token）；若服务端墓碑已清理则自动回退完整发布。
+func (e *Engine) RenewShare(ctx context.Context, shareID, ttlPreset string, resetDownloads bool) ([]protocol.ShareURL, bool, error) {
+	rec, err := e.db.GetLocalShare(ctx, shareID)
+	if err != nil || rec == nil {
+		return nil, false, protocol.NewError(protocol.ErrShareNotFound)
+	}
+	now := time.Now()
+	rec.TTLPreset = ttlPreset
+	rec.ExpiresAt = protocol.ComputeExpiresAt(ttlPreset, now)
+	rec.Status = "active"
+	rec.UpdatedAt = now.UnixMilli()
+	if err := e.db.SaveLocalShare(ctx, rec); err != nil {
+		return nil, false, err
+	}
+
+	targets, _ := e.db.ListShareTargets(ctx, shareID)
+	seen := make(map[string]bool)
+	rebuilt := false
+	var urls []protocol.ShareURL
+
+	for _, t := range targets {
+		if seen[t.ServerID] {
+			continue
+		}
+		seen[t.ServerID] = true
+		e.mu.RLock()
+		sc := e.servers[t.ServerID]
+		e.mu.RUnlock()
+		if sc == nil || !sc.IsConnected() {
+			continue
+		}
+		var tp *protocol.TextPayload
+		if rec.Kind == protocol.KindText && rec.TextContent != nil && sc.Capabilities().TextCacheEnabled {
+			b := []byte(*rec.TextContent)
+			isEnc := false
+			if rec.E2EEEnabled {
+				ck, _ := e.keyBox.Open(rec.E2EEKeyEnc)
+				b, _ = crypto.EncryptText(ck, rec.ShareID, "text/plain; charset=utf-8", b)
+				isEnc = true
+			}
+			tp = &protocol.TextPayload{ContentBase64: base64.StdEncoding.EncodeToString(b), MimeType: "text/plain; charset=utf-8", IsEncrypted: isEnc}
+		}
+		env, err := sc.Call(ctx, protocol.MsgShareRenew, protocol.ShareRenewReq{
+			ShareID:            shareID,
+			TTLPreset:          ttlPreset,
+			ExpiresAt:          rec.ExpiresAt,
+			ResetDownloadCount: resetDownloads,
+			UpdatedAt:          rec.UpdatedAt,
+			TextPayload:        tp,
+		})
+		if err != nil {
+			var pe *protocol.ProtocolError
+			if errors.As(err, &pe) && pe.Code == protocol.ErrShareNotFound {
+				// 墓碑已清理，自动回退完整发布生成新链接
+				su, _, pubErr := e.publishRecordToServer(ctx, sc, rec, nil)
+				if pubErr != nil {
+					return urls, rebuilt, pubErr
+				}
+				rebuilt = true
+				urls = append(urls, *su)
+				continue
+			}
+			return urls, rebuilt, err
+		}
+		var resp protocol.SharePublishResp
+		_ = json.Unmarshal(env.Payload, &resp)
+		fullURL := resp.ShareBaseURL
+		if rec.E2EEEnabled && len(rec.E2EEKeyEnc) > 0 {
+			if ck, err := e.keyBox.Open(rec.E2EEKeyEnc); err == nil {
+				fullURL = fullURL + "#k=" + base64.RawURLEncoding.EncodeToString(ck)
+			}
+		}
+		urls = append(urls, protocol.ShareURL{
+			ServerID: sc.serverID, ServerName: sc.name,
+			ShareToken: resp.ShareToken, ShareBaseURL: resp.ShareBaseURL, ShareURL: fullURL,
+		})
+	}
+	return urls, rebuilt, nil
+}
+
+// DeleteShare 删除本地及各服务端上的分享。
+func (e *Engine) DeleteShare(ctx context.Context, shareID string) error {
+	targets, _ := e.db.ListShareTargets(ctx, shareID)
+	seen := make(map[string]bool)
+	for _, t := range targets {
+		if seen[t.ServerID] {
+			continue
+		}
+		seen[t.ServerID] = true
+		e.mu.RLock()
+		sc := e.servers[t.ServerID]
+		e.mu.RUnlock()
+		if sc != nil && sc.IsConnected() {
+			_, _ = sc.Call(ctx, protocol.MsgShareDelete, protocol.ShareDeleteReq{ShareID: shareID})
+		}
+	}
+	return e.db.DeleteLocalShare(ctx, shareID)
+}
+
+// RebindShareSource 为 source_missing / source_modified 条目重新绑定源文件并同步各服务端。
+func (e *Engine) RebindShareSource(ctx context.Context, shareID string, newPaths []string) error {
+	rec, err := e.db.GetLocalShare(ctx, shareID)
+	if err != nil || rec == nil {
+		return protocol.NewError(protocol.ErrShareNotFound)
+	}
+	sources, manifest, totalSize, plainSHA, err := scanLocalPaths(newPaths)
+	if err != nil {
+		return err
+	}
+	manifest.Title = rec.Title
+	if len(sources) == 1 {
+		manifest.SHA256 = plainSHA
+	}
+	srcJSON, _ := json.Marshal(sources)
+	manJSON, _ := json.Marshal(manifest)
+	rec.SourcePathsJSON = string(srcJSON)
+	rec.ManifestJSON = string(manJSON)
+	rec.TotalSize = totalSize
+	rec.FileCount = len(sources)
+	rec.SHA256 = plainSHA
+	rec.Status = "active"
+	rec.UpdatedAt = time.Now().UnixMilli()
+	if err := e.db.SaveLocalShare(ctx, rec); err != nil {
+		return err
+	}
+	targets, _ := e.db.ListShareTargets(ctx, shareID)
+	seen := make(map[string]bool)
+	for _, t := range targets {
+		if seen[t.ServerID] {
+			continue
+		}
+		seen[t.ServerID] = true
+		e.mu.RLock()
+		sc := e.servers[t.ServerID]
+		e.mu.RUnlock()
+		if sc != nil && sc.IsConnected() {
+			_, _, _ = e.publishRecordToServer(ctx, sc, rec, nil)
+		}
+	}
+	e.emit("share.rebound", map[string]any{"share_id": shareID})
+	return nil
+}
+
+// buildProvider 为发布端构建某条本地分享的 Frame/HTTP 数据提供器（检测源文件缺失/变更并挂接原子预扣）。
+func (e *Engine) buildProvider(sc *ServerConn, shareID string) (*transfer.ShareProvider, []string, []string, string, error) {
+	rec, err := e.db.GetLocalShare(e.ctx, shareID)
+	if err != nil || rec == nil {
+		return nil, nil, nil, "", protocol.NewError(protocol.ErrShareNotFound)
+	}
+	var sources []sourceFileMeta
+	_ = json.Unmarshal([]byte(rec.SourcePathsJSON), &sources)
+	paths := make([]string, len(sources))
+	names := make([]string, len(sources))
+	for i, s := range sources {
+		if _, err := os.Stat(s.Path); err != nil {
+			rec.Status = "source_missing"
+			_ = e.db.SaveLocalShare(e.ctx, rec)
+			return nil, nil, nil, "", protocol.NewError(protocol.ErrSourceFileMissing)
+		}
+		paths[i] = s.Path
+		names[i] = s.Name
+	}
+	var ck []byte
+	if rec.E2EEEnabled && len(rec.E2EEKeyEnc) > 0 {
+		ck, _ = e.keyBox.Open(rec.E2EEKeyEnc)
+	}
+	var acquireFn func(string) error
+	var releaseFn func(string)
+	if rec.MaxDownloads != nil && sc != nil {
+		acquireFn = func(transferID string) error {
+			_, err := sc.Call(e.ctx, protocol.MsgShareDownloadAcquire, protocol.ShareDownloadAcquireReq{
+				ShareID:    shareID,
+				TransferID: transferID,
+			})
+			return err
+		}
+		releaseFn = func(transferID string) {
+			_, _ = sc.Call(e.ctx, protocol.MsgShareDownloadRelease, protocol.ShareDownloadReleaseReq{
+				ShareID:    shareID,
+				TransferID: transferID,
+			})
+		}
+	}
+	return &transfer.ShareProvider{
+		ShareID:      rec.ShareID,
+		Kind:         rec.Kind,
+		E2EEEnabled:  rec.E2EEEnabled,
+		ContentKey:   ck,
+		ManifestJSON: rec.ManifestJSON,
+		FilePaths:    paths,
+		EntryNames:   names,
+		ArchiveName:  rec.Title,
+		Acquire:      acquireFn,
+		Release:      releaseFn,
+	}, paths, names, rec.Title, nil
+}
+
+// 发布端处理入站 WebRTC Offer / ICE / RelayOpen
+func (e *Engine) handleIncomingRTCOffer(sc *ServerConn, offer protocol.RTCSDPPayload) {
+	if e.disableP2P {
+		return
+	}
+	provider, _, _, _, err := e.buildProvider(sc, offer.ShareID)
+	if err != nil {
+		return
+	}
+	pc, err := webrtc.NewAnswerer(sc.Capabilities().ICEServers, offer.SDP, webrtc.SignalSender{
+		SendSDP: func(msgType, sdp string) error {
+			return sc.SendEvent(msgType, protocol.RTCSDPPayload{
+				SessionID:    offer.SessionID,
+				ShareID:      offer.ShareID,
+				TargetNodeID: offer.FromID,
+				SDP:          sdp,
+			})
+		},
+		SendICE: func(cand protocol.RTCCandidate) error {
+			return sc.SendEvent(protocol.MsgRTCICE, protocol.RTCICEPayload{
+				SessionID:    offer.SessionID,
+				ShareID:      offer.ShareID,
+				TargetNodeID: offer.FromID,
+				Candidate:    cand,
+			})
+		},
+	})
+	if err != nil {
+		return
+	}
+	e.mu.Lock()
+	e.rtcPeers[offer.SessionID] = pc
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		delete(e.rtcPeers, offer.SessionID)
+		e.mu.Unlock()
+		_ = pc.Close()
+	}()
+	waitCtx, cancel := context.WithTimeout(e.ctx, protocol.DefaultWebRTCTimeout)
+	defer cancel()
+	if err := pc.WaitOpen(waitCtx); err != nil {
+		return
+	}
+	_ = transfer.ServeFrameConn(pc, provider)
+}
+
+func (e *Engine) handleIncomingRTCAnswer(p protocol.RTCSDPPayload) {
+	e.mu.RLock()
+	pc := e.rtcPeers[p.SessionID]
+	e.mu.RUnlock()
+	if pc != nil {
+		_ = pc.SetAnswer(p.SDP)
+	}
+}
+
+func (e *Engine) handleIncomingRTCICE(p protocol.RTCICEPayload) {
+	e.mu.RLock()
+	pc := e.rtcPeers[p.SessionID]
+	e.mu.RUnlock()
+	if pc != nil {
+		_ = pc.AddICECandidate(p.Candidate)
+	}
+}
+
+func (e *Engine) handleIncomingRelayOpen(sc *ServerConn, evt protocol.RelayOpenEvent) {
+	provider, paths, names, archName, err := e.buildProvider(sc, evt.ShareID)
+	if err != nil {
+		return
+	}
+	if evt.Mode == protocol.RelayModeHTTPStream {
+		_ = trelay.ServeHTTPStream(e.ctx, sc.baseURL, evt, paths, names, archName)
+		return
+	}
+	conn, err := trelay.DialRelayWS(e.ctx, sc.baseURL, "/api/v1/relay/"+evt.RelaySessionID, evt.PublisherTicket)
+	if err != nil {
+		return
+	}
+	_ = transfer.ServeFrameConn(trelay.NewWSFrameConn(conn), provider)
+}
+
+// ParseShareLink 解析 https://.../s/<token>[#k=...] 或 multishare://open?url=...。
+func ParseShareLink(raw string) (serverBaseURL, shareToken string, hashKey []byte, err error) {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "multishare://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if u.Host == "open" {
+			target := u.Query().Get("url")
+			if target == "" {
+				return "", "", nil, protocol.NewError(protocol.ErrBadRequest, "深链缺少 url 参数")
+			}
+			raw = target
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", "", nil, protocol.NewError(protocol.ErrBadRequest, "无效的分享链接")
+	}
+	if !strings.HasPrefix(u.Path, "/s/") {
+		return "", "", nil, protocol.NewError(protocol.ErrBadRequest, "链接格式不是 /s/<share_token>")
+	}
+	shareToken = strings.TrimPrefix(u.Path, "/s/")
+	serverBaseURL = strings.ToLower(u.Scheme) + "://" + u.Host
+	if u.Fragment != "" {
+		for _, part := range strings.Split(u.Fragment, "&") {
+			if strings.HasPrefix(part, "k=") {
+				hashKey, _ = base64.RawURLEncoding.DecodeString(strings.TrimPrefix(part, "k="))
+			}
+		}
+	}
+	return serverBaseURL, shareToken, hashKey, nil
+}
+
+// InspectLink 拉取远端分享元信息并返回预览结果（供 GUI 弹窗确认）。
+func (e *Engine) InspectLink(ctx context.Context, rawURL, passcode, domainName, domainPassword string) (*LinkInspection, string, error) {
+	srvURL, token, hk, err := ParseShareLink(rawURL)
+	if err != nil {
+		return nil, "", err
+	}
+	meta, ticket, err := fetchShareMetaWithOptionalVerify(ctx, srvURL, token, passcode, domainName, domainPassword)
+	if err != nil {
+		return nil, "", err
+	}
+	insp := &LinkInspection{
+		RawURL:        rawURL,
+		ServerBaseURL: srvURL,
+		ShareToken:    token,
+		HasHashKey:    len(hk) == 32,
+		Meta:          meta,
+		EstimatedPath: "unavailable",
+	}
+	if meta.Kind == protocol.KindText && meta.TextCached {
+		insp.EstimatedPath = "text_cache"
+	} else if meta.PublisherOnline {
+		if !e.disableP2P {
+			insp.EstimatedPath = "webrtc"
+		} else if meta.RelayEnabled {
+			insp.EstimatedPath = "relay"
+		}
+	}
+	if meta.E2EEEnabled && len(hk) == 32 && meta.EncryptedManifest != "" {
+		if m, err := crypto.DecryptManifest(hk, meta.ShareID, meta.EncryptedManifest); err == nil {
+			insp.DecryptedName = m.Title
+		}
+	} else {
+		insp.DecryptedName = meta.Title
+	}
+	return insp, ticket, nil
+}
+
+// DownloadOptions 描述客户端下载选项。
+type DownloadLinkOptions struct {
+	RawURL         string
+	OutputDir      string
+	Passcode       string
+	DomainName     string
+	DomainPassword string
+	FileIndex      uint32
+	ZipMode        bool
+	ContentKey     []byte // 可选：域内 E2EE 解包后的 content_key
+}
+
+// DownloadLink 执行完整寻路（WebRTC P2P → 已开转发的服务端中转），均失败且未开转发返回 ERR_P2P_FAILED_RELAY_DISABLED。
+func (e *Engine) DownloadLink(ctx context.Context, opts DownloadLinkOptions) (string, string, error) {
+	srvURL, token, hk, err := ParseShareLink(opts.RawURL)
+	if err != nil {
+		return "", "", err
+	}
+	ck := opts.ContentKey
+	if len(ck) == 0 {
+		ck = hk
+	}
+	meta, ticket, err := fetchShareMetaWithOptionalVerify(ctx, srvURL, token, opts.Passcode, opts.DomainName, opts.DomainPassword)
+	if err != nil {
+		return "", "", err
+	}
+	if !meta.Unlocked {
+		if meta.PasscodeRequired {
+			return "", "", protocol.NewError(protocol.ErrPasscodeRequired)
+		}
+		return "", "", protocol.NewError(protocol.ErrDomainAuthRequired)
+	}
+
+	// 纯文本已暂存：直接 HTTP 获取（发布端离线仍可读）
+	if meta.Kind == protocol.KindText && meta.TextCached {
+		rawText, err := fetchCachedText(ctx, srvURL, token, ticket, meta.ShareID, ck)
+		if err != nil {
+			return "", "", err
+		}
+		name := meta.Title
+		if meta.E2EEEnabled && len(ck) == 32 && meta.EncryptedManifest != "" {
+			if m, err := crypto.DecryptManifest(ck, meta.ShareID, meta.EncryptedManifest); err == nil && m.Title != "" {
+				name = m.Title
+			}
+		}
+		if name == "" {
+			name = "text"
+		}
+		if err := os.MkdirAll(opts.OutputDir, 0o755); err != nil {
+			return "", "", err
+		}
+		savePath := filepath.Join(opts.OutputDir, name+".txt")
+		if err := os.WriteFile(savePath, rawText, 0o644); err != nil {
+			return "", "", err
+		}
+		return savePath, "text_cache", nil
+	}
+
+	if !meta.PublisherOnline {
+		return "", "", protocol.NewError(protocol.ErrPublisherOffline)
+	}
+
+	var manifest protocol.Manifest
+	if meta.E2EEEnabled {
+		if len(ck) != 32 {
+			return "", "", protocol.NewError(protocol.ErrBadRequest, "缺少 E2EE 解密密钥（#k=）")
+		}
+		m, err := crypto.DecryptManifest(ck, meta.ShareID, meta.EncryptedManifest)
+		if err != nil {
+			return "", "", err
+		}
+		manifest = *m
+	} else if meta.Manifest != nil {
+		manifest = *meta.Manifest
+	}
+
+	entry := protocol.ManifestEntry{Index: opts.FileIndex, Path: meta.Title, Size: meta.TotalSize}
+	for _, it := range manifest.Entries {
+		if it.Index == opts.FileIndex {
+			entry = it
+			break
+		}
+	}
+	saveName := filepath.Base(entry.Path)
+	if opts.ZipMode {
+		base := manifest.Title
+		if base == "" {
+			base = meta.Title
+		}
+		if base == "" {
+			base = "archive"
+		}
+		saveName = base + ".zip"
+	}
+	if saveName == "" || saveName == "." {
+		saveName = "download.bin"
+	}
+	savePath := filepath.Join(opts.OutputDir, saveName)
+	transferID := newID()
+	nowMs := time.Now().UnixMilli()
+	task := &clientdb.TransferTaskRecord{
+		TaskID:        transferID,
+		Direction:     "download",
+		ShareID:       meta.ShareID,
+		ShareURL:      opts.RawURL,
+		PeerNodeID:    meta.PublisherNodeID,
+		Title:         saveName,
+		SavePath:      savePath,
+		TotalBytes:    entry.Size,
+		ChunkSize:     protocol.WebRTCChunkSize,
+		Status:        "connecting",
+		CreatedAt:     nowMs,
+		UpdatedAt:     nowMs,
+	}
+	saveTask := func(status, mode string, transferred int64, bm []byte, err error) {
+		task.Status = status
+		if mode != "" {
+			task.TransportMode = mode
+		}
+		if transferred >= 0 {
+			task.TransferredBytes = transferred
+		}
+		if bm != nil {
+			task.BitmapBlob = bm
+		}
+		if err != nil {
+			var pe *protocol.ProtocolError
+			if errors.As(err, &pe) {
+				task.ErrorCode = pe.Code
+				task.ErrorMessage = pe.Message
+			} else {
+				task.ErrorCode = protocol.ErrBadRequest
+				task.ErrorMessage = err.Error()
+			}
+		} else {
+			task.ErrorCode = ""
+			task.ErrorMessage = ""
+		}
+		task.UpdatedAt = time.Now().UnixMilli()
+		_ = e.db.SaveTransferTask(ctx, task)
+		e.emit("transfer.updated", task)
+	}
+	saveTask("connecting", "", 0, nil, nil)
+
+	var lastEmit int64
+	dlOpts := transfer.DownloadOptions{
+		ShareID:     meta.ShareID,
+		TransferID:  transferID,
+		FileIndex:   opts.FileIndex,
+		TotalSize:   entry.Size,
+		ExpectedSHA: entry.SHA256,
+		ChunkSize:   protocol.WebRTCChunkSize,
+		SavePath:    savePath,
+		E2EEEnabled: meta.E2EEEnabled,
+		ContentKey:  ck,
+		ZipMode:     opts.ZipMode,
+		OnProgress: func(transferred int64, bm []byte) {
+			cur := time.Now().UnixMilli()
+			if cur-lastEmit >= 200 || (entry.Size > 0 && transferred >= entry.Size) {
+				lastEmit = cur
+				saveTask("running", task.TransportMode, transferred, bm, nil)
+			}
+		},
+	}
+
+	// 1. 尝试 WebRTC P2P
+	if !e.disableP2P {
+		if pc, err := e.dialWebRTCGuest(ctx, srvURL, token, ticket, meta); err == nil {
+			defer pc.Close()
+			task.TransportMode = "webrtc"
+			saveTask("running", "webrtc", 0, nil, nil)
+			if bm, err := transfer.DownloadViaFrameConn(pc, dlOpts); err == nil {
+				saveTask("completed", "webrtc", entry.Size, bm, nil)
+				return savePath, "webrtc", nil
+			}
+		}
+	}
+
+	// 2. P2P 失败：尝试当前服务端或已连且开启转发的其他服务端容灾中转
+	if meta.RelayEnabled {
+		fc, err := dialRelayGuest(ctx, srvURL, token, ticket)
+		if err != nil {
+			saveTask("failed", "relay", -1, nil, err)
+			return "", "", err
+		}
+		defer fc.Close()
+		saveTask("running", "relay", 0, nil, nil)
+		bm, err := transfer.DownloadViaFrameConn(fc, dlOpts)
+		if err != nil {
+			saveTask("failed", "relay", -1, bm, err)
+			return "", "", err
+		}
+		saveTask("completed", "relay", entry.Size, bm, nil)
+		return savePath, "relay", nil
+	}
+
+	// 多服务端容灾：检查其他已连服务端是否同时托管该 share_id 且开启转发
+	e.mu.RLock()
+	candidates := make([]*ServerConn, 0, len(e.servers))
+	for _, sc := range e.servers {
+		if sc.IsConnected() && sc.Capabilities().RelayEnabled {
+			candidates = append(candidates, sc)
+		}
+	}
+	e.mu.RUnlock()
+	for _, sc := range candidates {
+		env, err := sc.Call(ctx, protocol.MsgRelayRequest, protocol.RelayRequestReq{
+			ShareID:      meta.ShareID,
+			TargetNodeID: meta.PublisherNodeID,
+		})
+		if err != nil {
+			continue
+		}
+		var rs protocol.RelaySessionResp
+		if json.Unmarshal(env.Payload, &rs) != nil {
+			continue
+		}
+		fc, err := trelay.DialWSTunnel(ctx, sc.baseURL, rs.WSPath, rs.ReceiverTicket)
+		if err != nil {
+			continue
+		}
+		saveTask("running", "relay", 0, nil, nil)
+		if bm, err := transfer.DownloadViaFrameConn(fc, dlOpts); err == nil {
+			_ = fc.Close()
+			saveTask("completed", "relay", entry.Size, bm, nil)
+			return savePath, "relay", nil
+		}
+		_ = fc.Close()
+	}
+
+	pe := protocol.NewError(protocol.ErrP2PFailedRelayDisabled)
+	saveTask("failed", "", -1, nil, pe)
+	return "", "", pe
+}
+
+func (e *Engine) dialWebRTCGuest(ctx context.Context, srvURL, token, ticket string, meta *protocol.PublicShareResp) (*webrtc.PeerConn, error) {
+	wsHeaders := http.Header{}
+	if ticket != "" {
+		wsHeaders.Set("Authorization", "Bearer "+ticket)
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 8 * time.Second}
+	conn, _, err := dialer.DialContext(ctx, toWSURL(srvURL, "/api/v1/public/shares/"+url.PathEscape(token)+"/signal"), wsHeaders)
+	if err != nil {
+		return nil, err
+	}
+	sessionID := newID()
+	var writeMu sync.Mutex
+	sendEnv := func(msgType string, payload any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return conn.WriteJSON(&protocol.Envelope{V: 1, Type: msgType, TS: time.Now().UnixMilli(), Payload: mustJSON(payload)})
+	}
+	pc, err := webrtc.NewOfferer(meta.ICEServers, webrtc.SignalSender{
+		SendSDP: func(msgType, sdp string) error {
+			return sendEnv(msgType, protocol.RTCSDPPayload{SessionID: sessionID, ShareID: meta.ShareID, SDP: sdp})
+		},
+		SendICE: func(cand protocol.RTCCandidate) error {
+			return sendEnv(protocol.MsgRTCICE, protocol.RTCICEPayload{SessionID: sessionID, ShareID: meta.ShareID, Candidate: cand})
+		},
+	})
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	go func() {
+		defer conn.Close()
+		for {
+			var env protocol.Envelope
+			if err := conn.ReadJSON(&env); err != nil {
+				return
+			}
+			switch env.Type {
+			case protocol.MsgRTCAnswer:
+				var p protocol.RTCSDPPayload
+				if json.Unmarshal(env.Payload, &p) == nil {
+					_ = pc.SetAnswer(p.SDP)
+				}
+			case protocol.MsgRTCICE:
+				var p protocol.RTCICEPayload
+				if json.Unmarshal(env.Payload, &p) == nil {
+					_ = pc.AddICECandidate(p.Candidate)
+				}
+			}
+		}
+	}()
+	waitCtx, cancel := context.WithTimeout(ctx, protocol.DefaultWebRTCTimeout)
+	defer cancel()
+	if err := pc.WaitOpen(waitCtx); err != nil {
+		_ = pc.Close()
+		return nil, err
+	}
+	return pc, nil
+}
+
+func dialRelayGuest(ctx context.Context, srvURL, token, ticket string) (*trelay.WSFrameConn, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(srvURL, "/")+"/api/v1/public/shares/"+url.PathEscape(token)+"/relay-sessions", nil)
+	if err != nil {
+		return nil, err
+	}
+	if ticket != "" {
+		req.Header.Set("Authorization", "Bearer "+ticket)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, parseHTTPError(resp.Body, resp.StatusCode)
+	}
+	var rs protocol.RelaySessionResp
+	if err := json.NewDecoder(resp.Body).Decode(&rs); err != nil {
+		return nil, err
+	}
+	return trelay.DialWSTunnel(ctx, srvURL, rs.WSPath, rs.ReceiverTicket)
+}
+
+func fetchShareMetaWithOptionalVerify(ctx context.Context, srvURL, token, passcode, domainName, domainPassword string) (*protocol.PublicShareResp, string, error) {
+	meta, err := fetchMeta(ctx, srvURL, token, "")
+	if err != nil {
+		return nil, "", err
+	}
+	if meta.Unlocked {
+		return meta, "", nil
+	}
+	if passcode == "" && domainPassword == "" {
+		return meta, "", nil
+	}
+	vreq := protocol.PublicVerifyReq{Passcode: passcode}
+	if meta.DomainAuthRequired && domainName != "" && domainPassword != "" {
+		ak, _, err := crypto.DeriveDomainKeys(meta.CanonicalServerOrigin, domainName, domainPassword)
+		if err != nil {
+			return nil, "", err
+		}
+		vreq.DomainName = domainName
+		vreq.DomainAuthKey = base64.RawURLEncoding.EncodeToString(ak)
+	}
+	body, _ := json.Marshal(vreq)
+	req, _ := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(srvURL, "/")+"/api/v1/public/shares/"+url.PathEscape(token)+"/verify", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", parseHTTPError(resp.Body, resp.StatusCode)
+	}
+	var vr protocol.PublicVerifyResp
+	if err := json.NewDecoder(resp.Body).Decode(&vr); err != nil {
+		return nil, "", err
+	}
+	meta2, err := fetchMeta(ctx, srvURL, token, vr.AccessTicket)
+	return meta2, vr.AccessTicket, err
+}
+
+func fetchMeta(ctx context.Context, srvURL, token, ticket string) (*protocol.PublicShareResp, error) {
+	req, _ := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(srvURL, "/")+"/api/v1/public/shares/"+url.PathEscape(token), nil)
+	if ticket != "" {
+		req.Header.Set("Authorization", "Bearer "+ticket)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, parseHTTPError(resp.Body, resp.StatusCode)
+	}
+	var meta protocol.PublicShareResp
+	if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
+		return nil, err
+	}
+	return &meta, nil
+}
+
+func fetchCachedText(ctx context.Context, srvURL, token, ticket, shareID string, ck []byte) ([]byte, error) {
+	req, _ := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(srvURL, "/")+"/api/v1/public/shares/"+url.PathEscape(token)+"/text", nil)
+	if ticket != "" {
+		req.Header.Set("Authorization", "Bearer "+ticket)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, parseHTTPError(resp.Body, resp.StatusCode)
+	}
+	var tr protocol.PublicTextResp
+	if err := json.NewDecoder(resp.Body).Decode(&tr); err != nil {
+		return nil, err
+	}
+	raw, err := base64.StdEncoding.DecodeString(tr.ContentBase64)
+	if err != nil {
+		return nil, err
+	}
+	if tr.IsEncrypted {
+		if len(ck) != 32 {
+			return nil, protocol.NewError(protocol.ErrBadRequest, "缺少 E2EE 解密密钥（#k=）")
+		}
+		return crypto.DecryptText(ck, shareID, tr.MimeType, raw)
+	}
+	return raw, nil
+}
+
+func parseHTTPError(r io.Reader, status int) error {
+	var body struct {
+		Error *protocol.ProtocolError `json:"error"`
+	}
+	_ = json.NewDecoder(r).Decode(&body)
+	if body.Error != nil && body.Error.Code != "" {
+		return body.Error
+	}
+	return fmt.Errorf("服务端返回 HTTP %d", status)
+}
+
+// ToggleLANOpenMode 显式开关零服务器局域网直连模式。
+func (e *Engine) ToggleLANOpenMode(enable bool, pin string) (int, error) {
+	if err := e.restartLANServer(enable, pin, enable); err != nil {
+		return 0, err
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.lanSrv != nil {
+		return e.lanSrv.Port(), nil
+	}
+	return 0, nil
+}
+
+func (e *Engine) LANOpenEnabled() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.lanOpen
+}
+
+func (e *Engine) restartLANServer(openMode bool, pin string, forceAdvertise bool) error {
+	e.mu.Lock()
+	old := e.lanSrv
+	e.lanOpen = openMode
+	e.lanPin = pin
+	var authKeys [][]byte
+	for _, sc := range e.servers {
+		sc.mu.RLock()
+		for _, dr := range sc.joinedDomains {
+			if len(dr.authKey) > 0 {
+				authKeys = append(authKeys, dr.authKey)
+			}
+		}
+		sc.mu.RUnlock()
+	}
+	e.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	adv := forceAdvertise || len(authKeys) > 0
+	srv, err := lan.StartServer(e.nodeID, e.pub, e.priv, openMode, e.nickname, pin, authKeys, adv, func(peerNodeID string, fc *lan.TLSFrameConn) {
+		defer fc.Close()
+		// 局域网入站帧处理器：按首帧 META_REQ 的 share_id 查找分享
+		mf, err := fc.RecvFrame()
+		if err != nil || mf.MsgType != protocol.FrameMetaReq {
+			return
+		}
+		var req protocol.MetaReqPayload
+		_ = json.Unmarshal(mf.Payload, &req)
+		prov, _, _, _, err := e.buildProvider(nil, req.ShareID)
+		if err != nil {
+			if pe, ok := err.(*protocol.ProtocolError); ok {
+				if f, ferr := protocol.NewJSONFrame(protocol.FrameTransferErr, mf.StreamID, pe); ferr == nil {
+					_ = fc.SendFrame(f)
+				}
+			}
+			return
+		}
+		_ = transfer.ServeFrameConnWithFirst(fc, mf, prov)
+	})
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.lanSrv = srv
+	e.mu.Unlock()
+	return nil
+}
+
+func scanLocalPaths(paths []string) ([]sourceFileMeta, protocol.Manifest, int64, string, error) {
+	if len(paths) == 0 {
+		return nil, protocol.Manifest{}, 0, "", protocol.NewError(protocol.ErrBadRequest, "请至少指定一个文件或文件夹")
+	}
+	var sources []sourceFileMeta
+	var entries []protocol.ManifestEntry
+	var total int64
+	var idx uint32
+	for _, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return nil, protocol.Manifest{}, 0, "", err
+		}
+		st, err := os.Stat(abs)
+		if err != nil {
+			return nil, protocol.Manifest{}, 0, "", protocol.NewError(protocol.ErrSourceFileMissing)
+		}
+		if st.IsDir() {
+			base := filepath.Base(abs)
+			err = filepath.WalkDir(abs, func(cur string, d fs.DirEntry, werr error) error {
+				if werr != nil || d.IsDir() {
+					return werr
+				}
+				info, err := d.Info()
+				if err != nil {
+					return err
+				}
+				rel, _ := filepath.Rel(abs, cur)
+				rel = filepath.ToSlash(filepath.Join(base, rel))
+				h, _ := hashFile(cur)
+				sources = append(sources, sourceFileMeta{Path: cur, Name: rel, Size: info.Size(), MTime: info.ModTime().UnixMilli()})
+				entries = append(entries, protocol.ManifestEntry{Index: idx, Path: rel, Size: info.Size(), Mime: mime.TypeByExtension(filepath.Ext(cur)), SHA256: h})
+				total += info.Size()
+				idx++
+				return nil
+			})
+			if err != nil {
+				return nil, protocol.Manifest{}, 0, "", err
+			}
+		} else {
+			h, _ := hashFile(abs)
+			name := filepath.Base(abs)
+			sources = append(sources, sourceFileMeta{Path: abs, Name: name, Size: st.Size(), MTime: st.ModTime().UnixMilli()})
+			entries = append(entries, protocol.ManifestEntry{Index: idx, Path: name, Size: st.Size(), Mime: mime.TypeByExtension(filepath.Ext(abs)), SHA256: h})
+			total += st.Size()
+			idx++
+		}
+	}
+	singleSHA := ""
+	if len(entries) == 1 {
+		singleSHA = entries[0].SHA256
+	}
+	return sources, protocol.Manifest{Entries: entries}, total, singleSHA, nil
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// DefaultCLIDataDir 与 DefaultGUIDataDir 确保 GUI 与 CLI 默认数据目录完全隔离。
+func DefaultCLIDataDir() string {
+	return defaultRoleDir("cli")
+}
+
+func DefaultGUIDataDir() string {
+	return defaultRoleDir("gui")
+}
+
+func defaultRoleDir(role string) string {
+	if runtime.GOOS == "windows" {
+		if app := os.Getenv("APPDATA"); app != "" {
+			return filepath.Join(app, "multi-share", role)
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, "Library", "Application Support", "multi-share", role)
+		}
+	}
+	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
+		return filepath.Join(xdg, "multi-share", role)
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "share", "multi-share", role)
+}

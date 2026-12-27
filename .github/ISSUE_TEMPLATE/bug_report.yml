@@ -1,0 +1,73 @@
+name: Bug 反馈
+description: 报告程序错误、异常崩溃、协议或加密互通问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题。提交前请确认未在日志或截图中包含真实密码、私钥、访问令牌或私密分享链接（尤其是 `#k=...` 片段）。
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: 涉及组件
+      multiple: true
+      options:
+        - mshare-server（服务端）
+        - mshare（独立 CLI / TUI）
+        - mshare-core / mobile（核心库与移动端绑定）
+        - gui（Flutter 跨平台客户端）
+        - web（浏览器落地页 / /admin 管理面板）
+        - crypto / protocol（加密与通信协议）
+        - deploy / ci（部署与工作流）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 运行平台
+      multiple: true
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Android
+        - iOS
+        - Docker / 浏览器
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Commit
+      placeholder: 例如：v1.0.0-rc1 或 commit SHA
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰说明发生了什么，以及预期行为是什么。
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 启动 mshare-server（是否开启 relay / admin）
+        2. 在客户端执行 ...
+        3. 观察到 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 错误码 / 脱敏日志
+      description: 如涉及 `ERR_P2P_FAILED_RELAY_DISABLED` 等错误码请一并附上；请先移除敏感字段。
+      render: text

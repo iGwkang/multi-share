@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 部署与运维文档
+    url: https://github.com/iGwkang/multi-share/blob/main/docs/deployment.md
+    about: 查看单二进制、Docker、反代、Coturn 与备份排查指南
+  - name: 安全漏洞私密报告
+    url: https://github.com/iGwkang/multi-share/blob/main/SECURITY.md
+    about: 请勿在公开 Issue 中披露安全漏洞细节，请按安全策略私密上报

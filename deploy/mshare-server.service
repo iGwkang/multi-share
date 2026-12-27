@@ -1,0 +1,19 @@
+[Unit]
+Description=multi-share 自部署服务端
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mshare
+Group=mshare
+WorkingDirectory=/var/lib/multi-share
+ExecStart=/usr/local/bin/mshare-server -config /etc/multi-share/config.yaml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/multi-share
+
+[Install]
+WantedBy=multi-user.target

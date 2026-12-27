@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>multi-share 管理后台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="container">
+    <div class="brand">
+      <h1>multi-share 管理后台</h1>
+      <button id="btn-logout" class="secondary hidden">退出登录</button>
+    </div>
+
+    <div id="login-card" class="card hidden">
+      <h2>管理员登录</h2>
+      <label for="admin-pwd">管理员口令</label>
+      <input id="admin-pwd" type="password" placeholder="请输入管理口令" />
+      <div class="actions">
+        <button id="btn-login">登录</button>
+      </div>
+      <div id="login-err" class="alert error hidden"></div>
+    </div>
+
+    <div id="panel" class="hidden">
+      <div class="card">
+        <h2>运行总览</h2>
+        <div class="grid" id="stats-grid"></div>
+      </div>
+
+      <div class="card">
+        <h2>服务端中转转发（热开关）</h2>
+        <p style="color:var(--muted);font-size:13px;">切换后立即持久化并向所有在线客户端广播 <code>server.capabilities.updated</code>。</p>
+        <div class="grid">
+          <div>
+            <label>转发状态</label>
+            <select id="relay-enabled">
+              <option value="false">关闭（仅允许 P2P 直连）</option>
+              <option value="true">开启（P2P 失败时允许中转）</option>
+            </select>
+          </div>
+          <div>
+            <label>单文件上限（字节，0=不限）</label>
+            <input id="relay-max-bytes" type="number" />
+          </div>
+          <div>
+            <label>全服限速（字节/秒，0=不限）</label>
+            <input id="relay-rate-bps" type="number" />
+          </div>
+          <div>
+            <label>单连接限速（字节/秒，0=不限）</label>
+            <input id="relay-conn-bps" type="number" />
+          </div>
+        </div>
+        <div class="actions">
+          <button id="btn-save-relay">保存并生效</button>
+        </div>
+        <div id="relay-msg" class="alert info hidden"></div>
+      </div>
+
+      <div class="card">
+        <h2>在线节点</h2>
+        <table>
+          <thead><tr><th>NodeID</th><th>昵称</th><th>平台</th><th>所属域</th><th>来源地址</th></tr></thead>
+          <tbody id="nodes-body"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>域列表</h2>
+        <table>
+          <thead><tr><th>域名</th><th>类型</th><th>在线人数</th><th>空闲回收(天)</th></tr></thead>
+          <tbody id="domains-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+  <script src="/static/admin.js"></script>
+</body>
+</html>
