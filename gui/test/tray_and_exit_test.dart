@@ -1,13 +1,19 @@
 // ignore_for_file: deprecated_member_use
 
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multi_share_gui/screens/settings_screen.dart';
 import 'package:multi_share_gui/services/core_bridge.dart';
+import 'package:multi_share_gui/services/local_api_client.dart';
 import 'package:multi_share_gui/services/platform_service.dart';
 import 'package:multi_share_gui/state/app_state.dart';
 import 'package:multi_share_gui/theme/app_theme.dart';
 import 'package:tray_manager/legacy.dart';
+
+class _PassThroughHttpOverrides extends HttpOverrides {}
 
 void main() {
   test('右键系统托盘图标在 Windows/macOS 主动弹出菜单，Linux 交由面板托管', () async {
@@ -281,5 +287,53 @@ X-GNOME-Autostart-enabled=true
     await tester.pumpAndSettle();
     expect(tester.widget<SwitchListTile>(autoSwitch).value, isTrue);
     expect(find.text('自启动已开启'), findsOneWidget);
+  });
+
+  test('SSE 长连接静默期间 cancel 与 AppState.shutdown 不再挂死退出流程', () async {
+    await HttpOverrides.runZoned(() async {
+      var shutdownRequested = false;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((req) async {
+        if (req.uri.path == '/local/v1/events') {
+          req.response.headers.contentType = ContentType('text', 'event-stream');
+          req.response.bufferOutput = false;
+          req.response.write('event: ready\ndata: {"node_id":"test"}\n\n');
+          await req.response.flush();
+          // 模拟静默 SSE 长连接，不主动关闭响应
+          return;
+        }
+        if (req.uri.path == '/local/v1/shutdown') {
+          shutdownRequested = true;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write('{"ok":true}');
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      final client = LocalApiClient(port: server.port, token: 'test-token');
+      addTearDown(client.dispose);
+      final ready = Completer<String>();
+      final sub = client.subscribeEvents().listen((evt) {
+        if (!ready.isCompleted) ready.complete(evt);
+      });
+      expect(await ready.future.timeout(const Duration(seconds: 2)), 'ready');
+
+      final sw = Stopwatch()..start();
+      await sub.cancel().timeout(const Duration(seconds: 1));
+      expect(sw.elapsedMilliseconds, lessThan(1000));
+
+      // 验证 AppState.shutdown() 会触发 /local/v1/shutdown 并快速返回
+      final platform = PlatformService(isDesktopOverride: true, isLinuxOverride: false);
+      final client2 = LocalApiClient(port: server.port, token: 'test-token');
+      final state2 = AppState(bridge: CoreBridge(), platform: platform);
+      state2.api = client2;
+      await state2.shutdown().timeout(const Duration(seconds: 2));
+      expect(shutdownRequested, isTrue);
+    }, createHttpClient: (ctx) => _PassThroughHttpOverrides().createHttpClient(ctx));
   });
 }

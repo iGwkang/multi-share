@@ -33,6 +33,12 @@ class AppState extends ChangeNotifier {
   ThemeMode themeMode = ThemeMode.dark;
   Uri? pendingDeepLink;
   StreamSubscription<String>? _sseSub;
+  Timer? _sseReconnectTimer;
+  int _sseRetryCount = 0;
+  bool _sseConnectedOnce = false;
+  bool _refreshing = false;
+  bool _refreshQueued = false;
+  bool _disposed = false;
 
   AppState({required this.bridge, required this.platform}) {
     platform.minimizeToTrayOnClose = minimizeToTrayOnClose;
@@ -89,45 +95,83 @@ class AppState extends ChangeNotifier {
   }
 
   void _startEventStream() {
+    _sseReconnectTimer?.cancel();
+    _sseReconnectTimer = null;
     _sseSub?.cancel();
     final client = api;
-    if (client == null) return;
+    if (client == null || _disposed) return;
     _sseSub = client.subscribeEvents().listen(
       (evt) {
-        if (evt != 'ready') {
-          unawaited(refreshAll());
+        _sseRetryCount = 0;
+        if (evt == 'ready') {
+          if (_sseConnectedOnce) {
+            unawaited(refreshAll());
+          }
+          _sseConnectedOnce = true;
+          return;
         }
+        unawaited(refreshAll());
       },
-      onError: (_) {},
+      onError: (_) {
+        _scheduleEventReconnect();
+      },
+      onDone: () {
+        _scheduleEventReconnect();
+      },
     );
+  }
+
+  void _scheduleEventReconnect() {
+    if (_disposed || api == null) return;
+    _sseReconnectTimer?.cancel();
+    final delaySec = (_sseRetryCount < 3) ? (1 << _sseRetryCount) : 5;
+    _sseRetryCount++;
+    _sseReconnectTimer = Timer(Duration(seconds: delaySec), () {
+      if (!_disposed && api != null) {
+        _startEventStream();
+      }
+    });
   }
 
   Future<void> refreshAll() async {
     final client = api;
-    if (client == null) return;
+    if (client == null || _disposed) return;
+    if (_refreshing) {
+      _refreshQueued = true;
+      return;
+    }
+    _refreshing = true;
     try {
-      final results = await Future.wait([
-        client.getStatus(),
-        client.listDomains(),
-        client.listShares(),
-        client.listTransfers(),
-      ]);
-      status = results[0] as AppStatus;
-      domains = results[1] as List<DomainView>;
-      shares = results[2] as List<LocalShare>;
-      transfers = results[3] as List<TransferTask>;
+      do {
+        _refreshQueued = false;
+        try {
+          final results = await Future.wait([
+            client.getStatus(),
+            client.listDomains(),
+            client.listShares(),
+            client.listTransfers(),
+          ]);
+          if (_disposed || api != client) return;
+          status = results[0] as AppStatus;
+          domains = results[1] as List<DomainView>;
+          shares = results[2] as List<LocalShare>;
+          transfers = results[3] as List<TransferTask>;
 
-      // Android 存在活跃文件分享或进行中传输时自动保持前台通知服务
-      if (platform.isAndroid) {
-        final activeTransfers = transfers.where((t) => t.status == 'running' || t.status == 'connecting').length;
-        final activeFiles = shares.where((s) => s.status == 'active' && s.kind != 'text').length;
-        await platform.setAndroidForegroundService(
-          enabled: activeFiles > 0 || activeTransfers > 0,
-          text: '活跃分享: $activeFiles，进行中传输: $activeTransfers',
-        );
-      }
-      notifyListeners();
-    } catch (_) {}
+          // Android 存在活跃文件分享或进行中传输时自动保持前台通知服务
+          if (platform.isAndroid) {
+            final activeTransfers = transfers.where((t) => t.status == 'running' || t.status == 'connecting').length;
+            final activeFiles = shares.where((s) => s.status == 'active' && s.kind != 'text').length;
+            await platform.setAndroidForegroundService(
+              enabled: activeFiles > 0 || activeTransfers > 0,
+              text: '活跃分享: $activeFiles，进行中传输: $activeTransfers',
+            );
+          }
+          notifyListeners();
+        } catch (_) {}
+      } while (_refreshQueued && !_disposed && api == client);
+    } finally {
+      _refreshing = false;
+    }
   }
 
   Future<void> refreshLanPeers() async {
@@ -304,14 +348,32 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> shutdown() async {
-    await _sseSub?.cancel();
-    await api?.shutdown();
-    api?.dispose();
-    await bridge.stop();
+    _disposed = true;
+    _sseReconnectTimer?.cancel();
+    _sseReconnectTimer = null;
+    final sse = _sseSub;
+    _sseSub = null;
+    final client = api;
+    api = null;
+    if (sse != null) {
+      try {
+        await sse.cancel().timeout(const Duration(seconds: 1));
+      } catch (_) {}
+    }
+    if (client != null) {
+      await client.shutdown();
+      client.dispose();
+    }
+    try {
+      await bridge.stop().timeout(const Duration(seconds: 4));
+    } catch (_) {}
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    _sseReconnectTimer?.cancel();
+    _sseReconnectTimer = null;
     _sseSub?.cancel();
     api?.dispose();
     super.dispose();

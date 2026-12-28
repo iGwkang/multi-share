@@ -60,7 +60,9 @@ class _MultiShareAppState extends State<MultiShareApp> {
   Future<void> _quitApp() async {
     if (_quitting) return;
     _quitting = true;
-    await _state.shutdown();
+    try {
+      await _state.shutdown().timeout(const Duration(seconds: 5));
+    } catch (_) {}
     await _platform.forceDestroyWindow();
   }
 
@@ -105,6 +107,7 @@ class _MultiShareAppState extends State<MultiShareApp> {
     _platform.onShowWindow = () => _platform.showMainWindow();
     _platform.onWindowFocused = () {
       unawaited(_state.refreshAutostartStatus());
+      unawaited(_state.refreshAll());
     };
     _platform.onQuickShareClipboard = () async {
       final data = await Clipboard.getData(Clipboard.kTextPlain);

@@ -261,21 +261,72 @@ class LocalApiClient {
 
   Future<void> shutdown() async {
     try {
-      await _request('POST', '/local/v1/shutdown');
+      await _request('POST', '/local/v1/shutdown').timeout(const Duration(seconds: 2));
     } catch (_) {}
   }
 
   /// 订阅 /local/v1/events SSE 实时事件流。
-  Stream<String> subscribeEvents() async* {
-    final req = http.Request('GET', Uri.parse('$_base/local/v1/events'))
-      ..headers['Authorization'] = 'Bearer $token'
-      ..headers['Accept'] = 'text/event-stream';
-    final res = await _http.send(req);
-    await for (final line in res.stream.transform(utf8.decoder).transform(const LineSplitter())) {
-      if (line.startsWith('event:')) {
-        yield line.substring(6).trim();
+  /// 使用 StreamController 而非 async* + await for，避免 SSE 长连接静默期间 cancel() 挂死退出流程。
+  Stream<String> subscribeEvents() {
+    final controller = StreamController<String>();
+    StreamSubscription<String>? upstream;
+    var canceled = false;
+
+    controller.onListen = () {
+      final req = http.Request('GET', Uri.parse('$_base/local/v1/events'))
+        ..headers['Authorization'] = 'Bearer $token'
+        ..headers['Accept'] = 'text/event-stream';
+      _http.send(req).then((res) {
+        if (canceled || controller.isClosed) {
+          unawaited(res.stream.listen((_) {}).cancel());
+          return;
+        }
+        if (res.statusCode >= 400) {
+          unawaited(res.stream.listen((_) {}).cancel());
+          controller.addError(ApiException('ERR_SSE_HTTP_${res.statusCode}', '事件流连接失败 (${res.statusCode})'));
+          unawaited(controller.close());
+          return;
+        }
+        upstream = res.stream
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .listen(
+              (line) {
+                if (!canceled && !controller.isClosed && line.startsWith('event:')) {
+                  controller.add(line.substring(6).trim());
+                }
+              },
+              onError: (Object err, StackTrace st) {
+                if (!canceled && !controller.isClosed) {
+                  controller.addError(err, st);
+                }
+              },
+              onDone: () {
+                if (!controller.isClosed) {
+                  unawaited(controller.close());
+                }
+              },
+            );
+      }).catchError((Object err, StackTrace st) {
+        if (!canceled && !controller.isClosed) {
+          controller.addError(err, st);
+          unawaited(controller.close());
+        }
+      });
+    };
+
+    controller.onCancel = () async {
+      canceled = true;
+      final sub = upstream;
+      upstream = null;
+      if (sub != null) {
+        try {
+          await sub.cancel();
+        } catch (_) {}
       }
-    }
+    };
+
+    return controller.stream;
   }
 
   void dispose() {
