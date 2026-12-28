@@ -398,6 +398,12 @@ func (sc *ServerConn) handleEvent(env *protocol.Envelope) {
 			sc.mu.Lock()
 			if dr := sc.joinedDomains[evt.DomainName]; dr != nil {
 				dr.peers[evt.NodeID] = protocol.PeerInfo{NodeID: evt.NodeID, Nickname: evt.Nickname, Platform: evt.Platform}
+				for sid, sh := range dr.shares {
+					if sh.NodeID == evt.NodeID && !sh.PublisherOnline {
+						sh.PublisherOnline = true
+						dr.shares[sid] = sh
+					}
+				}
 			}
 			sc.mu.Unlock()
 			sc.engine.emit("peer.online", map[string]any{"server_id": sc.serverID, "event": evt})
@@ -408,6 +414,12 @@ func (sc *ServerConn) handleEvent(env *protocol.Envelope) {
 			sc.mu.Lock()
 			if dr := sc.joinedDomains[evt.DomainName]; dr != nil {
 				delete(dr.peers, evt.NodeID)
+				for sid, sh := range dr.shares {
+					if sh.NodeID == evt.NodeID && sh.PublisherOnline {
+						sh.PublisherOnline = false
+						dr.shares[sid] = sh
+					}
+				}
 			}
 			sc.mu.Unlock()
 			sc.engine.emit("peer.offline", map[string]any{"server_id": sc.serverID, "event": evt})

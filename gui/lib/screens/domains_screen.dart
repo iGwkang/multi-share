@@ -338,8 +338,6 @@ class _DomainsScreenState extends State<DomainsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final c = AppColors.of(context);
-    final textTheme = Theme.of(context).textTheme;
     final servers = widget.state.status?.servers ?? const <ServerStatus>[];
     final domains = widget.state.domains;
     final selectedServerId = _selectedServerId != null &&
@@ -364,7 +362,13 @@ class _DomainsScreenState extends State<DomainsScreen> {
             trailing: Wrap(
               spacing: 8,
               runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
+                IconButton(
+                  tooltip: '刷新域与分享',
+                  icon: const Icon(Icons.refresh_rounded, size: 19),
+                  onPressed: () => widget.state.refreshAll(),
+                ),
                 OutlinedButton.icon(
                   onPressed: _showAddServerDialog,
                   icon: const Icon(Icons.dns_outlined, size: 17),
@@ -500,98 +504,19 @@ class _DomainsScreenState extends State<DomainsScreen> {
                             return true;
                           }).toList();
 
-                          return Material(
+                          return _DomainCard(
                             key: ValueKey('${d.serverId}:${d.domainName}'),
-                            color: c.surface,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          side: BorderSide(color: c.border),
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        child: Theme(
-                          data: Theme.of(ctx).copyWith(dividerColor: Colors.transparent),
-                          child: ExpansionTile(
-                            initiallyExpanded: true,
-                            tilePadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
-                            childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 16),
-                            title: Wrap(
-                              spacing: 8,
-                              runSpacing: 6,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                Text(d.domainName, style: textTheme.titleMedium),
-                                StatusPill(label: d.serverName, tone: PillTone.neutral, truncate: true),
-                                if (d.hasPassword)
-                                  const StatusPill(
-                                    label: '加密域',
-                                    tone: PillTone.e2ee,
-                                    icon: Icons.lock_outline_rounded,
-                                  ),
-                              ],
-                            ),
-                            subtitle: Padding(
-                              padding: const EdgeInsets.only(top: 4),
-                              child: Text(
-                                '在线节点 ${d.peers.length} · 可见分享 ${filteredShares.length}',
-                                style: AppTypography.tabular(
-                                  textTheme.bodySmall!.copyWith(color: c.textSecondary),
-                                ),
-                              ),
-                            ),
-                            trailing: IconButton(
-                              tooltip: '退出域',
-                              icon: const Icon(Icons.logout_rounded, size: 19),
-                              onPressed: () async {
-                                await widget.state.api?.leaveDomain(
-                                  server: d.serverId,
-                                  domain: d.domainName,
-                                );
-                                await widget.state.refreshAll();
-                              },
-                            ),
-                            children: [
-                              if (d.peers.isNotEmpty) ...[
-                                Align(
-                                  alignment: Alignment.centerLeft,
-                                  child: Wrap(
-                                    spacing: 6,
-                                    runSpacing: 6,
-                                    children: d.peers
-                                        .map(
-                                          (p) => StatusPill(
-                                            label: '${p.nickname} (${p.platform})',
-                                            icon: platformIcon(p.platform),
-                                            tone: PillTone.success,
-                                          ),
-                                        )
-                                        .toList(),
-                                  ),
-                                ),
-                                const SizedBox(height: 12),
-                              ],
-                              Divider(color: c.border),
-                              const SizedBox(height: 8),
-                              if (filteredShares.isEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(vertical: 16),
-                                  child: Text(
-                                    '当前域暂无符合筛选条件的分享条目',
-                                    style: textTheme.bodySmall?.copyWith(color: c.textMuted),
-                                  ),
-                                )
-                              else
-                                Column(
-                                  children: [
-                                    for (var idx = 0; idx < filteredShares.length; idx++) ...[
-                                      if (idx > 0) Divider(color: c.border.withValues(alpha: 0.7)),
-                                      _buildShareRow(ctx, filteredShares[idx]),
-                                    ],
-                                  ],
-                                ),
-                            ],
-                          ),
-                        ),
-                      );
+                            domain: d,
+                            filteredShares: filteredShares,
+                            onLeave: () async {
+                              await widget.state.api?.leaveDomain(
+                                server: d.serverId,
+                                domain: d.domainName,
+                              );
+                              await widget.state.refreshAll();
+                            },
+                            shareRowBuilder: (share) => _buildShareRow(ctx, share),
+                          );
                     },
                   ),
           ),
@@ -660,6 +585,185 @@ class _DomainsScreenState extends State<DomainsScreen> {
           FilledButton.tonal(
             onPressed: () => widget.onOpenShareUrl(sh.shareBaseUrl),
             child: const Text('预览 / 下载'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 域卡片容器：将头部悬停反馈限制在分隔线以上，补充折叠指示箭头并保持退出图标语义克制。
+class _DomainCard extends StatefulWidget {
+  final DomainView domain;
+  final List<DomainShareView> filteredShares;
+  final Future<void> Function() onLeave;
+  final Widget Function(DomainShareView share) shareRowBuilder;
+
+  const _DomainCard({
+    super.key,
+    required this.domain,
+    required this.filteredShares,
+    required this.onLeave,
+    required this.shareRowBuilder,
+  });
+
+  @override
+  State<_DomainCard> createState() => _DomainCardState();
+}
+
+class _DomainCardState extends State<_DomainCard> {
+  bool _expanded = true;
+  bool _headerHovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final textTheme = Theme.of(context).textTheme;
+    final d = widget.domain;
+    final filteredShares = widget.filteredShares;
+
+    return Material(
+      color: c.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: _headerHovered ? c.borderStrong : c.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            onTap: () => setState(() => _expanded = !_expanded),
+            onHover: (hovered) {
+              if (_headerHovered != hovered) {
+                setState(() => _headerHovered = hovered);
+              }
+            },
+            hoverColor: c.accent.withValues(alpha: 0.045),
+            highlightColor: c.accent.withValues(alpha: 0.06),
+            splashColor: c.accent.withValues(alpha: 0.08),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 13, 12, 13),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(d.domainName, style: textTheme.titleMedium),
+                            StatusPill(label: d.serverName, tone: PillTone.neutral, truncate: true),
+                            if (d.hasPassword)
+                              const StatusPill(
+                                label: '加密域',
+                                tone: PillTone.e2ee,
+                                icon: Icons.lock_outline_rounded,
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '在线节点 ${d.peers.length} · 可见分享 ${filteredShares.length}',
+                          style: AppTypography.tabular(
+                            textTheme.bodySmall!.copyWith(color: c.textSecondary),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  AnimatedRotation(
+                    turns: _expanded ? 0.5 : 0.0,
+                    duration: const Duration(milliseconds: 180),
+                    curve: Curves.easeOutCubic,
+                    child: Icon(
+                      Icons.expand_more_rounded,
+                      size: 20,
+                      color: _headerHovered ? c.textPrimary : c.textMuted,
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  IconButton(
+                    tooltip: '退出域',
+                    style: IconButton.styleFrom(
+                      foregroundColor: c.textSecondary,
+                      hoverColor: c.dangerSoft,
+                      highlightColor: c.dangerSoft,
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    icon: const Icon(Icons.logout_rounded, size: 18),
+                    onPressed: widget.onLeave,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          AnimatedCrossFade(
+            firstChild: const SizedBox(width: double.infinity),
+            secondChild: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Divider(height: 1, thickness: 1, color: c.border),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (d.peers.isNotEmpty) ...[
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: d.peers
+                                .map(
+                                  (p) => StatusPill(
+                                    label: '${p.nickname} (${p.platform})',
+                                    icon: platformIcon(p.platform),
+                                    tone: PillTone.success,
+                                  ),
+                                )
+                                .toList(),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Divider(height: 1, thickness: 1, color: c.border.withValues(alpha: 0.65)),
+                        const SizedBox(height: 8),
+                      ],
+                      if (filteredShares.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          child: Center(
+                            child: Text(
+                              '当前域暂无符合筛选条件的分享条目',
+                              style: textTheme.bodySmall?.copyWith(color: c.textMuted),
+                            ),
+                          ),
+                        )
+                      else
+                        Column(
+                          children: [
+                            for (var idx = 0; idx < filteredShares.length; idx++) ...[
+                              if (idx > 0) Divider(color: c.border.withValues(alpha: 0.7)),
+                              widget.shareRowBuilder(filteredShares[idx]),
+                            ],
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            crossFadeState: _expanded ? CrossFadeState.showSecond : CrossFadeState.showFirst,
+            duration: const Duration(milliseconds: 180),
+            sizeCurve: Curves.easeOutCubic,
           ),
         ],
       ),

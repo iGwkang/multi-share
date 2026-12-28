@@ -698,6 +698,7 @@ func (e *Engine) sendDomainJoin(ctx context.Context, sc *ServerConn, domainName 
 	sc.mu.Lock()
 	sc.joinedDomains[resp.DomainName] = dr
 	sc.mu.Unlock()
+	e.emit("domain.joined", map[string]any{"server_id": sc.serverID, "domain_name": resp.DomainName})
 	return &resp, nil
 }
 
@@ -1452,6 +1453,7 @@ func (e *Engine) publishRecordToServer(ctx context.Context, sc *ServerConn, rec 
 			})
 		}
 	}
+	e.syncLocalDomainShareView(sc, rec, resp.ShareToken, resp.ShareBaseURL, domains, wrapped, resp.TextCached)
 	return &protocol.ShareURL{
 		ServerID:     sc.serverID,
 		ServerName:   sc.name,
@@ -1816,6 +1818,13 @@ func (e *Engine) RenewShare(ctx context.Context, shareID, ttlPreset string, rese
 			ServerID: sc.serverID, ServerName: sc.name,
 			ShareToken: resp.ShareToken, ShareBaseURL: resp.ShareBaseURL, ShareURL: fullURL,
 		})
+		var boundDomains []string
+		for _, dt := range targets {
+			if dt.ServerID == sc.serverID && dt.DomainName != "" {
+				boundDomains = append(boundDomains, dt.DomainName)
+			}
+		}
+		e.syncLocalDomainShareView(sc, rec, resp.ShareToken, resp.ShareBaseURL, boundDomains, nil, resp.TextCached)
 	}
 	return urls, rebuilt, nil
 }
@@ -1835,8 +1844,88 @@ func (e *Engine) DeleteShare(ctx context.Context, shareID string) error {
 		if sc != nil && sc.IsConnected() {
 			_, _ = sc.Call(ctx, protocol.MsgShareDelete, protocol.ShareDeleteReq{ShareID: shareID})
 		}
+		if sc != nil {
+			e.removeLocalDomainShareView(sc, shareID)
+		}
 	}
 	return e.db.DeleteLocalShare(ctx, shareID)
+}
+
+func (e *Engine) syncLocalDomainShareView(sc *ServerConn, rec *clientdb.LocalShareRecord, shareToken, shareBaseURL string, domains []string, wrapped map[string]string, textCached bool) {
+	if sc == nil || rec == nil {
+		return
+	}
+	activeSet := make(map[string]bool, len(domains))
+	if rec.VisibilityMode != protocol.VisibilityLinkOnly {
+		for _, dn := range domains {
+			activeSet[dn] = true
+		}
+	}
+	view := protocol.DomainShareView{
+		ShareID:           rec.ShareID,
+		ShareToken:        shareToken,
+		ShareBaseURL:      shareBaseURL,
+		NodeID:            e.nodeID,
+		Nickname:          e.nickname,
+		PublisherOnline:   sc.IsConnected(),
+		Kind:              rec.Kind,
+		Title:             rec.Title,
+		TotalSize:         rec.TotalSize,
+		FileCount:         rec.FileCount,
+		SHA256:            rec.SHA256,
+		ManifestJSON:      rec.ManifestJSON,
+		E2EEEnabled:       rec.E2EEEnabled,
+		HasPasscode:       len(rec.PasscodeEnc) > 0,
+		RequireDomainAuth: rec.RequireDomainAuth,
+		MaxDownloads:      rec.MaxDownloads,
+		TextCached:        textCached,
+		CreatedAt:         rec.CreatedAt,
+		UpdatedAt:         rec.UpdatedAt,
+		ExpiresAt:         rec.ExpiresAt,
+	}
+	var upserted []protocol.ShareUpsertEvent
+	var removed []protocol.ShareRemoveEvent
+	sc.mu.Lock()
+	for dn, dr := range sc.joinedDomains {
+		if activeSet[dn] {
+			sv := view
+			if wrapped != nil {
+				sv.WrappedKey = wrapped[dn]
+			} else if prev, ok := dr.shares[rec.ShareID]; ok {
+				sv.WrappedKey = prev.WrappedKey
+			}
+			dr.shares[rec.ShareID] = sv
+			upserted = append(upserted, protocol.ShareUpsertEvent{DomainName: dn, Share: sv})
+		} else if _, ok := dr.shares[rec.ShareID]; ok {
+			delete(dr.shares, rec.ShareID)
+			removed = append(removed, protocol.ShareRemoveEvent{DomainName: dn, ShareID: rec.ShareID})
+		}
+	}
+	sc.mu.Unlock()
+	for _, evt := range upserted {
+		e.emit("share.upsert", map[string]any{"server_id": sc.serverID, "event": evt})
+	}
+	for _, evt := range removed {
+		e.emit("share.remove", map[string]any{"server_id": sc.serverID, "event": evt})
+	}
+}
+
+func (e *Engine) removeLocalDomainShareView(sc *ServerConn, shareID string) {
+	if sc == nil {
+		return
+	}
+	var removed []protocol.ShareRemoveEvent
+	sc.mu.Lock()
+	for dn, dr := range sc.joinedDomains {
+		if _, ok := dr.shares[shareID]; ok {
+			delete(dr.shares, shareID)
+			removed = append(removed, protocol.ShareRemoveEvent{DomainName: dn, ShareID: shareID})
+		}
+	}
+	sc.mu.Unlock()
+	for _, evt := range removed {
+		e.emit("share.remove", map[string]any{"server_id": sc.serverID, "event": evt})
+	}
 }
 
 // UpdateShare 编辑既有分享的标题、可见范围、提取码、域鉴权、下载上限与主页公开设置并同步各服务端。
@@ -2071,6 +2160,7 @@ func (e *Engine) UpdateShare(ctx context.Context, opts UpdateShareOptions) error
 				})
 			}
 		}
+		e.syncLocalDomainShareView(sc, rec, resp.ShareToken, resp.ShareBaseURL, domains, wrapped, resp.TextCached)
 	}
 	if err := e.db.SaveLocalShare(ctx, rec); err != nil {
 		return err

@@ -316,18 +316,22 @@ func (h *Hub) cleanupSession(s *ClientSession) {
 		joined = append(joined, dn)
 	}
 	s.mu.RUnlock()
+	removedDomains := make([]string, 0, len(joined))
 	for _, dn := range joined {
 		if dm, ok := h.domains[dn]; ok {
-			delete(dm, s.nodeID)
-			if len(dm) == 0 {
-				delete(h.domains, dn)
+			if cur, exists := dm[s.nodeID]; exists && cur == s {
+				delete(dm, s.nodeID)
+				removedDomains = append(removedDomains, dn)
+				if len(dm) == 0 {
+					delete(h.domains, dn)
+				}
 			}
 		}
 	}
 	h.mu.Unlock()
 
 	now := time.Now().UnixMilli()
-	for _, dn := range joined {
+	for _, dn := range removedDomains {
 		_ = h.db.TouchDomain(context.Background(), dn, now)
 		h.broadcastDomain(dn, s.nodeID, protocol.MsgPeerOffline, protocol.PeerOfflineEvent{
 			DomainName: dn,

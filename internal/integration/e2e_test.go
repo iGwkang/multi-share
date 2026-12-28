@@ -923,3 +923,105 @@ func TestE2EServerRemovalAndShareRepublishMigration(t *testing.T) {
 		t.Fatalf("DeleteOrphanShares=true 移除在线服务端后远端链接应已撤回")
 	}
 }
+
+func TestDomainRealtimeRefresh(t *testing.T) {
+	_, srvURL, _ := startTestServer(t, nil)
+	pub := startTestClient(t, "发布端", true)
+	recv := startTestClient(t, "接收端", true)
+
+	sPub := connectClient(t, pub, srvURL, "Main")
+	sRecv := connectClient(t, recv, srvURL, "Main")
+	ctx := context.Background()
+
+	if _, err := pub.JoinDomain(ctx, sPub, "sync-room", "RoomPwd#2026"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recv.JoinDomain(ctx, sRecv, "sync-room", "RoomPwd#2026"); err != nil {
+		t.Fatal(err)
+	}
+
+	pubCh := pub.Subscribe()
+	defer pub.Unsubscribe(pubCh)
+	recvCh := recv.Subscribe()
+	defer recv.Unsubscribe(recvCh)
+
+	waitEvent := func(ch chan core.Event, want string) {
+		t.Helper()
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		for {
+			select {
+			case evt := <-ch:
+				if evt.Type == want {
+					return
+				}
+			case <-deadline.C:
+				t.Fatalf("等待实时事件 %q 超时", want)
+			}
+		}
+	}
+
+	findTitle := func(c *core.Engine, shareID string) (string, bool) {
+		for _, dv := range c.ListDomainViews() {
+			if dv.DomainName != "sync-room" {
+				continue
+			}
+			for _, sh := range dv.Shares {
+				if sh.ShareID == shareID {
+					return sh.Title, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	res, err := pub.PublishShare(ctx, core.PublishOptions{
+		Kind:           protocol.KindText,
+		Text:           "实时同步验证内容",
+		Title:          "初始标题",
+		VisibilityMode: protocol.VisibilityAllDomains,
+		TTLPreset:      "1d",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(pubCh, "share.upsert")
+	waitEvent(recvCh, "share.upsert")
+
+	if title, ok := findTitle(pub, res.ShareID); !ok || title != "初始标题" {
+		t.Fatalf("发布端本地域视图未同步新分享: ok=%v title=%q", ok, title)
+	}
+	if title, ok := findTitle(recv, res.ShareID); !ok || title != "初始标题" {
+		t.Fatalf("接收端域视图未实时刷新新分享: ok=%v title=%q", ok, title)
+	}
+
+	if err := pub.UpdateShare(ctx, core.UpdateShareOptions{
+		ShareID:        res.ShareID,
+		Title:          "更新后标题",
+		VisibilityMode: protocol.VisibilityAllDomains,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(pubCh, "share.upsert")
+	waitEvent(recvCh, "share.upsert")
+
+	if title, ok := findTitle(pub, res.ShareID); !ok || title != "更新后标题" {
+		t.Fatalf("发布端域视图未同步更新标题: ok=%v title=%q", ok, title)
+	}
+	if title, ok := findTitle(recv, res.ShareID); !ok || title != "更新后标题" {
+		t.Fatalf("接收端域视图未同步更新标题: ok=%v title=%q", ok, title)
+	}
+
+	if err := pub.DeleteShare(ctx, res.ShareID); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(pubCh, "share.remove")
+	waitEvent(recvCh, "share.remove")
+
+	if _, ok := findTitle(pub, res.ShareID); ok {
+		t.Fatalf("删除后发布端域视图仍残留分享 %s", res.ShareID)
+	}
+	if _, ok := findTitle(recv, res.ShareID); ok {
+		t.Fatalf("删除后接收端域视图仍残留分享 %s", res.ShareID)
+	}
+}
