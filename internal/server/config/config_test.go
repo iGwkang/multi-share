@@ -46,6 +46,33 @@ func TestDefaultSecurityAndProxyHeaders(t *testing.T) {
 	if got := cfg.ClientIP(req); got != "203.0.113.10" {
 		t.Fatalf("未命中 CIDR 时不得采信 XFF，实际: %s", got)
 	}
+
+	// 支持 trusted_proxies 内置 "cloudflare" 别名并优先采信 CF-Connecting-IP 防伪造
+	cfgCF := DefaultConfig()
+	cfgCF.Server.TrustProxyHeaders = true
+	cfgCF.Server.TrustedProxies = []string{"cloudflare"}
+	if err := cfgCF.CompileTrustedProxies(); err != nil {
+		t.Fatalf("展开 cloudflare 别名失败: %v", err)
+	}
+	reqCF := httptest.NewRequest("GET", "https://share.example.com/", nil)
+	reqCF.RemoteAddr = "104.21.19.226:44321"
+	reqCF.Header.Set("X-Forwarded-For", "1.2.3.4, 198.51.100.88")
+	reqCF.Header.Set("CF-Connecting-IP", "198.51.100.88")
+	if got := cfgCF.ClientIP(reqCF); got != "198.51.100.88" {
+		t.Fatalf("Cloudflare 回源应优先采信 CF-Connecting-IP，实际: %s", got)
+	}
+	reqCFv6 := httptest.NewRequest("GET", "https://share.example.com/", nil)
+	reqCFv6.RemoteAddr = "[2606:4700:3031::6815:13e2]:51234"
+	reqCFv6.Header.Set("CF-Connecting-IP", "2001:db8::9")
+	if got := cfgCF.ClientIP(reqCFv6); got != "2001:db8::9" {
+		t.Fatalf("Cloudflare IPv6 回源应采信 CF-Connecting-IP，实际: %s", got)
+	}
+	reqUntrustedCF := httptest.NewRequest("GET", "https://share.example.com/", nil)
+	reqUntrustedCF.RemoteAddr = "203.0.113.10:55555"
+	reqUntrustedCF.Header.Set("CF-Connecting-IP", "198.51.100.88")
+	if got := cfgCF.ClientIP(reqUntrustedCF); got != "203.0.113.10" {
+		t.Fatalf("非 Cloudflare 源站直连不得采信伪造 CF-Connecting-IP，实际: %s", got)
+	}
 }
 
 func TestDefaultPublicICEServersAndOverrides(t *testing.T) {

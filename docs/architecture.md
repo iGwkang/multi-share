@@ -500,10 +500,10 @@ server:
   # 对外公网访问基地址（同时作为 canonical_server_origin 与 share_base_url 前缀）
   # 留空时根据请求 Host 与协议推导
   public_url: "https://share.example.com"
-  # 默认不信任反向代理头，防止直连暴露端口时伪造 X-Forwarded-For 绕过限频
-  # 仅在置于 Nginx / Caddy 等反向代理后且配置 trusted_proxies 时改为 true
+  # 默认不信任反向代理头，防止直连暴露端口时伪造转发头绕过限频
+  # 仅在置于 Nginx / Caddy / Cloudflare CDN 后且配置 trusted_proxies 时改为 true（命中后优先采信 CF-Connecting-IP，再回退 X-Forwarded-For / X-Real-IP）
   trust_proxy_headers: false
-  # 允许采信 X-Forwarded-* 的反向代理来源 CIDR 白名单（示例：["127.0.0.1/32", "::1/128"]）
+  # 允许采信转发头的反向代理来源 CIDR 白名单（支持内置别名 "cloudflare" 自动展开官方 IPv4/IPv6 网段；示例：["cloudflare", "127.0.0.1/32", "::1/128"]）
   trusted_proxies: []
   # SQLite 数据库文件路径（自动创建父目录）
   data_dir: "./data"

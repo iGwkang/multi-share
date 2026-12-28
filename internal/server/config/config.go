@@ -274,14 +274,52 @@ func (c *Config) ApplyEnv() error {
 	return nil
 }
 
-// CompileTrustedProxies 解析 CIDR 白名单。
+// CloudflareProxyCIDRs 返回 Cloudflare 官方 IPv4/IPv6 回源网段，供 trusted_proxies: ["cloudflare"] 自动展开。
+func CloudflareProxyCIDRs() []string {
+	return []string{
+		// Cloudflare IPv4
+		"173.245.48.0/20",
+		"103.21.244.0/22",
+		"103.22.200.0/22",
+		"103.31.4.0/22",
+		"141.101.64.0/18",
+		"108.162.192.0/18",
+		"190.93.240.0/20",
+		"188.114.96.0/20",
+		"197.234.240.0/22",
+		"198.41.128.0/17",
+		"162.158.0.0/15",
+		"104.16.0.0/13",
+		"104.24.0.0/14",
+		"172.64.0.0/13",
+		"131.0.72.0/22",
+		// Cloudflare IPv6
+		"2400:cb00::/32",
+		"2606:4700::/32",
+		"2803:f800::/32",
+		"2405:b500::/32",
+		"2405:8100::/32",
+		"2a06:98c0::/29",
+		"2c0f:f248::/32",
+	}
+}
+
+// CompileTrustedProxies 解析 CIDR 白名单（支持内置别名 "cloudflare" / "cf" 自动展开）。
 func (c *Config) CompileTrustedProxies() error {
 	c.trustedNets = nil
+	expanded := make([]string, 0, len(c.Server.TrustedProxies))
 	for _, raw := range c.Server.TrustedProxies {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			continue
 		}
+		if strings.EqualFold(raw, "cloudflare") || strings.EqualFold(raw, "cf") {
+			expanded = append(expanded, CloudflareProxyCIDRs()...)
+			continue
+		}
+		expanded = append(expanded, raw)
+	}
+	for _, raw := range expanded {
 		if !strings.Contains(raw, "/") {
 			ip := net.ParseIP(raw)
 			if ip == nil {
@@ -323,13 +361,16 @@ func (c *Config) isTrustedProxy(remoteAddr string) bool {
 	return false
 }
 
-// ClientIP 返回用于限频的真实客户端 IP（默认忽略 X-Forwarded-For，仅信任白名单反代）。
+// ClientIP 返回用于限频与审计的真实客户端 IP（默认忽略转发头，仅信任白名单反代；命中时优先采信 CF-Connecting-IP）。
 func (c *Config) ClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	if c.isTrustedProxy(r.RemoteAddr) {
+		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); net.ParseIP(cfIP) != nil {
+			return cfIP
+		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			first := strings.TrimSpace(strings.Split(xff, ",")[0])
 			if net.ParseIP(first) != nil {

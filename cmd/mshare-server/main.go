@@ -26,6 +26,13 @@ func main() {
 		runHashPassword()
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "init" {
+		if err := runInitSubcommand(os.Args[2:], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "生成配置失败: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "autostart" {
 		if err := runAutostartSubcommand(os.Args[2:], os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "自启动配置失败: %v\n", err)
