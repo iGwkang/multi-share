@@ -51,7 +51,13 @@ export interface RuntimeConfig {
   };
 }
 
-const DEFAULT_CF_ICE_SERVERS: ICEServer[] = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
+const DEFAULT_PUBLIC_ICE_SERVERS: ICEServer[] = [
+  { urls: ["stun:stun.cloudflare.com:3478"] },
+  { urls: ["stun:stun.chat.bilibili.com:3478"] },
+  { urls: ["stun:stun.l.google.com:19302"] },
+  { urls: ["stun:stun1.l.google.com:19302"] },
+  { urls: ["stun:global.stun.twilio.com:3478"] },
+];
 
 function parseBool(raw: string | undefined, fallback: boolean): boolean {
   if (raw === undefined || raw.trim() === "") {
@@ -120,12 +126,12 @@ export function parseDurationMs(raw: string | undefined, fallbackMs: number): nu
 
 function parseICEServers(raw: string | undefined): ICEServer[] {
   if (raw === undefined || raw.trim() === "") {
-    return DEFAULT_CF_ICE_SERVERS.map((item) => ({ urls: [...item.urls] }));
+    return DEFAULT_PUBLIC_ICE_SERVERS.map((item) => ({ urls: [...item.urls] }));
   }
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) {
-      return DEFAULT_CF_ICE_SERVERS.map((item) => ({ urls: [...item.urls] }));
+      return DEFAULT_PUBLIC_ICE_SERVERS.map((item) => ({ urls: [...item.urls] }));
     }
     const out: ICEServer[] = [];
     for (const item of parsed) {
@@ -145,7 +151,7 @@ function parseICEServers(raw: string | undefined): ICEServer[] {
     }
     return out;
   } catch {
-    return DEFAULT_CF_ICE_SERVERS.map((item) => ({ urls: [...item.urls] }));
+    return DEFAULT_PUBLIC_ICE_SERVERS.map((item) => ({ urls: [...item.urls] }));
   }
 }
 

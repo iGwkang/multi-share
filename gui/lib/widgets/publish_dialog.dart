@@ -350,13 +350,29 @@ class _PublishDialogState extends State<PublishDialog> {
                   Expanded(
                     child: DropdownButtonFormField<String>(
                       initialValue: _ttlPreset,
+                      isExpanded: true,
                       decoration: const InputDecoration(labelText: '过期时间'),
                       items: const [
-                        DropdownMenuItem(value: '1d', child: Text('1 天')),
-                        DropdownMenuItem(value: '3d', child: Text('3 天')),
-                        DropdownMenuItem(value: '7d', child: Text('7 天')),
-                        DropdownMenuItem(value: '30d', child: Text('30 天')),
-                        DropdownMenuItem(value: 'never', child: Text('永不过期')),
+                        DropdownMenuItem(
+                          value: '1d',
+                          child: Text('1 天', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: '3d',
+                          child: Text('3 天', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: '7d',
+                          child: Text('7 天', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: '30d',
+                          child: Text('30 天', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 'never',
+                          child: Text('永不过期', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
                       ],
                       onChanged: (v) => setState(() => _ttlPreset = v ?? '7d'),
                     ),
@@ -369,9 +385,18 @@ class _PublishDialogState extends State<PublishDialog> {
                       isExpanded: true,
                       decoration: const InputDecoration(labelText: '可见范围'),
                       items: const [
-                        DropdownMenuItem(value: 'all_domains', child: Text('全部已加入域')),
-                        DropdownMenuItem(value: 'selected_domains', child: Text('指定 (服务端, 域名)')),
-                        DropdownMenuItem(value: 'link_only', child: Text('仅链接可见（单独分享）')),
+                        DropdownMenuItem(
+                          value: 'all_domains',
+                          child: Text('全部已加入域', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 'selected_domains',
+                          child: Text('指定 (服务端, 域名)', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 'link_only',
+                          child: Text('仅链接可见（单独分享）', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
                       ],
                       onChanged: (v) {
                         setState(() {
@@ -518,11 +543,18 @@ class _PublishDialogState extends State<PublishDialog> {
                         const SizedBox(height: 6),
                         DropdownButtonFormField<String>(
                           initialValue: _authDomainName,
+                          isExpanded: true,
                           decoration: const InputDecoration(labelText: '限定校验域（可选）'),
                           items: [
-                            const DropdownMenuItem(value: '', child: Text('任一已绑定加密域均可')),
+                            const DropdownMenuItem(
+                              value: '',
+                              child: Text('任一已绑定加密域均可', maxLines: 1, overflow: TextOverflow.ellipsis),
+                            ),
                             for (final dn in _passwordDomainNames)
-                              DropdownMenuItem(value: dn, child: Text('仅限域：$dn')),
+                              DropdownMenuItem(
+                                value: dn,
+                                child: Text('仅限域：$dn', maxLines: 1, overflow: TextOverflow.ellipsis),
+                              ),
                           ],
                           onChanged: (v) => setState(() => _authDomainName = v ?? ''),
                         ),
@@ -597,12 +629,14 @@ class UrlSummaryDialog extends StatelessWidget {
   final String title;
   final List<ShareURL> urls;
   final List<String> warnings;
+  final VoidCallback? onRepublish;
 
   const UrlSummaryDialog({
     super.key,
     required this.title,
     required this.urls,
     this.warnings = const [],
+    this.onRepublish,
   });
 
   @override
@@ -610,6 +644,7 @@ class UrlSummaryDialog extends StatelessWidget {
     final c = AppColors.of(context);
     final textTheme = Theme.of(context).textTheme;
     final allText = urls.map((u) => u.shareUrl).join('\n');
+    final isEmpty = urls.isEmpty;
 
     return AlertDialog(
       title: Row(
@@ -618,15 +653,19 @@ class UrlSummaryDialog extends StatelessWidget {
             width: 34,
             height: 34,
             decoration: BoxDecoration(
-              color: c.successSoft,
+              color: isEmpty ? c.warningSoft : c.successSoft,
               borderRadius: BorderRadius.circular(9),
             ),
-            child: Icon(Icons.check_circle_outline_rounded, color: c.successText, size: 20),
+            child: Icon(
+              isEmpty ? Icons.link_off_rounded : Icons.check_circle_outline_rounded,
+              color: isEmpty ? c.warningText : c.successText,
+              size: 20,
+            ),
           ),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              '已生成分享链接：$title',
+              isEmpty ? '暂无有效分享链接：$title' : '已生成分享链接：$title',
               overflow: TextOverflow.ellipsis,
             ),
           ),
@@ -639,6 +678,21 @@ class UrlSummaryDialog extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (isEmpty)
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: c.warningSoft,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: c.warning.withValues(alpha: 0.4)),
+                  ),
+                  child: Text(
+                    '当前分享未发布到任何有效服务端（原服务端或域可能已被删除）。本地记录与设置均已保留，可重新发布到新的服务端生成链接。',
+                    style: textTheme.bodySmall?.copyWith(color: c.warningText),
+                  ),
+                ),
               for (final u in urls)
                 Container(
                   margin: const EdgeInsets.only(bottom: 10),
@@ -732,6 +786,15 @@ class UrlSummaryDialog extends StatelessWidget {
         ),
       ),
       actions: [
+        if (isEmpty && onRepublish != null)
+          FilledButton.icon(
+            onPressed: () {
+              Navigator.of(context).pop();
+              onRepublish!();
+            },
+            icon: const Icon(Icons.publish_rounded, size: 18),
+            label: const Text('重新发布'),
+          ),
         if (urls.isNotEmpty)
           OutlinedButton.icon(
             onPressed: () {
@@ -745,7 +808,7 @@ class UrlSummaryDialog extends StatelessWidget {
           ),
         FilledButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: const Text('完成'),
+          child: Text(isEmpty ? '关闭' : '完成'),
         ),
       ],
     );

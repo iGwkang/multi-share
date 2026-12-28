@@ -2,6 +2,8 @@ package config
 
 import (
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -43,5 +45,68 @@ func TestDefaultSecurityAndProxyHeaders(t *testing.T) {
 	// 非可信来源即便开了开关也不得采信
 	if got := cfg.ClientIP(req); got != "203.0.113.10" {
 		t.Fatalf("未命中 CIDR 时不得采信 XFF，实际: %s", got)
+	}
+}
+
+func TestDefaultPublicICEServersAndOverrides(t *testing.T) {
+	want := []string{
+		"stun:stun.cloudflare.com:3478",
+		"stun:stun.chat.bilibili.com:3478",
+		"stun:stun.l.google.com:19302",
+		"stun:stun1.l.google.com:19302",
+		"stun:global.stun.twilio.com:3478",
+	}
+	cfg := DefaultConfig()
+	if len(cfg.STUN.ExternalICEServers) != len(want) {
+		t.Fatalf("默认内置 STUN 数量期望 %d，实际 %d", len(want), len(cfg.STUN.ExternalICEServers))
+	}
+	for i, u := range want {
+		if len(cfg.STUN.ExternalICEServers[i].URLs) != 1 || cfg.STUN.ExternalICEServers[i].URLs[0] != u {
+			t.Fatalf("默认内置 STUN[%d] 期望 %s，实际 %+v", i, u, cfg.STUN.ExternalICEServers[i])
+		}
+	}
+
+	// 关闭内置 UDP STUN 时，仍应下发内置的 5 组公开 STUN
+	cfg.STUN.Enabled = false
+	caps := cfg.BuildCapabilities("1.0.0-test", nil)
+	if len(caps.ICEServers) != len(want) {
+		t.Fatalf("关闭内置 STUN 后应下发 %d 组公开 STUN，实际 %d", len(want), len(caps.ICEServers))
+	}
+
+	// YAML 未指定 external_ice_servers 时应保留内置列表
+	dir := t.TempDir()
+	keepPath := filepath.Join(dir, "keep.yaml")
+	if err := os.WriteFile(keepPath, []byte("stun:\n  enabled: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedKeep, err := Load(keepPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loadedKeep.STUN.ExternalICEServers) != len(want) {
+		t.Fatalf("YAML 未显式覆盖时应保留 %d 组默认 STUN，实际 %d", len(want), len(loadedKeep.STUN.ExternalICEServers))
+	}
+
+	// YAML 显式置空 external_ice_servers: [] 时应允许清空
+	clearPath := filepath.Join(dir, "clear.yaml")
+	if err := os.WriteFile(clearPath, []byte("stun:\n  enabled: false\n  external_ice_servers: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedClear, err := Load(clearPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loadedClear.STUN.ExternalICEServers) != 0 {
+		t.Fatalf("YAML 显式置空 external_ice_servers 时应为 0，实际 %d", len(loadedClear.STUN.ExternalICEServers))
+	}
+
+	// 环境变量 MSHARE_ICE_SERVERS_JSON 可覆盖列表
+	t.Setenv("MSHARE_ICE_SERVERS_JSON", `[{"urls":["stun:custom.example.com:3478"]}]`)
+	loadedEnv, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loadedEnv.STUN.ExternalICEServers) != 1 || loadedEnv.STUN.ExternalICEServers[0].URLs[0] != "stun:custom.example.com:3478" {
+		t.Fatalf("MSHARE_ICE_SERVERS_JSON 覆盖未生效: %+v", loadedEnv.STUN.ExternalICEServers)
 	}
 }

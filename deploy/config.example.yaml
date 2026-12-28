@@ -47,7 +47,13 @@ stun:
   enabled: true
   listen: ":3478"
   public_host: ""
-  external_ice_servers: []
+  # 省略该字段时自动内置以下 5 组公开 STUN；如需彻底禁用外部 STUN 可显式设为 []
+  external_ice_servers:
+    - urls: ["stun:stun.cloudflare.com:3478"]
+    - urls: ["stun:stun.chat.bilibili.com:3478"]
+    - urls: ["stun:stun.l.google.com:19302"]
+    - urls: ["stun:stun1.l.google.com:19302"]
+    - urls: ["stun:global.stun.twilio.com:3478"]
 
 admin:
   enabled: false

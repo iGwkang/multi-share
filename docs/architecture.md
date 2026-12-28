@@ -566,10 +566,14 @@ stun:
   listen: ":3478"
   # 对外公告的 STUN 地址（留空时根据 server.public_url 主机名推导）
   public_host: ""
-  # 可选追加的外部 STUN / TURN 服务器（WebRTC ICE 列表）
-  external_ice_servers: []
-  # 示例：
-  # - urls: ["stun:stun.l.google.com:19302"]
+  # 默认内置 5 组公开 STUN（兼顾国内低延迟与海外高可用；显式设为 [] 可关闭外部 STUN）
+  external_ice_servers:
+    - urls: ["stun:stun.cloudflare.com:3478"]
+    - urls: ["stun:stun.chat.bilibili.com:3478"]
+    - urls: ["stun:stun.l.google.com:19302"]
+    - urls: ["stun:stun1.l.google.com:19302"]
+    - urls: ["stun:global.stun.twilio.com:3478"]
+  # 追加 TURN 示例：
   # - urls: ["turn:turn.example.com:3478"]
   #   username: "mshare"
   #   credential: "secret"
@@ -605,5 +609,6 @@ log:
 | `MSHARE_DOMAIN_IDLE_TTL_DAYS` | `domain.idle_ttl_days` |
 | `MSHARE_STUN_ENABLED` | `stun.enabled` |
 | `MSHARE_STUN_LISTEN` | `stun.listen` |
+| `MSHARE_ICE_SERVERS_JSON` | `stun.external_ice_servers`（JSON 数组，覆盖默认内置公开 STUN） |
 | `MSHARE_ADMIN_ENABLED` | `admin.enabled` |
 | `MSHARE_ADMIN_PASSWORD` | 管理后台明文口令（仅启动时内存哈希化，不落盘日志） |

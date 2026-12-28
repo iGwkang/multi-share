@@ -23,6 +23,7 @@ class DomainsScreen extends StatefulWidget {
 class _DomainsScreenState extends State<DomainsScreen> {
   String _keyword = '';
   String _kindFilter = 'all';
+  String? _selectedServerId;
 
   Future<void> _showAddServerDialog() async {
     final urlCtrl = TextEditingController();
@@ -92,13 +93,48 @@ class _DomainsScreenState extends State<DomainsScreen> {
     tokenCtrl.dispose();
   }
 
+  Future<void> _confirmRemoveServer(ServerStatus server) async {
+    final orphanCount = widget.state.shares.where((s) => s.isOnlyOnServer(server.serverId)).length;
+    final res = await showConfirmRemoveServerDialog(
+      context,
+      server.name,
+      orphanShareCount: orphanCount,
+    );
+    if (!res.confirmed) return;
+    try {
+      await widget.state.api?.removeServer(
+        server.serverId,
+        deleteOrphanShares: res.deleteOrphanShares,
+      );
+      if (mounted && _selectedServerId == server.serverId) {
+        setState(() => _selectedServerId = null);
+      }
+      await widget.state.refreshAll();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('移除失败：$e')));
+    }
+  }
+
+  String _formatServerLabel(ServerStatus s) {
+    final name = s.name.trim();
+    final url = s.baseUrl.trim();
+    if (name.isEmpty || name == url) return url;
+    final uri = Uri.tryParse(url);
+    if (uri != null && uri.authority == name) return url;
+    return '$name ($url)';
+  }
+
   Future<void> _showJoinDomainDialog() async {
     final servers = widget.state.status?.servers ?? const <ServerStatus>[];
     if (servers.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请先添加一个服务端')));
       return;
     }
-    var selectedServer = servers.first.serverId;
+    var selectedServer = _selectedServerId != null &&
+            servers.any((s) => s.serverId == _selectedServerId)
+        ? _selectedServerId!
+        : servers.first.serverId;
     final domCtrl = TextEditingController();
     final pwdCtrl = TextEditingController();
     final ok = await showDialog<bool>(
@@ -119,9 +155,19 @@ class _DomainsScreenState extends State<DomainsScreen> {
               children: [
                 DropdownButtonFormField<String>(
                   initialValue: selectedServer,
+                  isExpanded: true,
                   decoration: const InputDecoration(labelText: '目标服务端'),
                   items: servers
-                      .map((s) => DropdownMenuItem(value: s.serverId, child: Text('${s.name} (${s.baseUrl})')))
+                      .map(
+                        (s) => DropdownMenuItem(
+                          value: s.serverId,
+                          child: Text(
+                            _formatServerLabel(s),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      )
                       .toList(),
                   onChanged: (v) => setLocal(() => selectedServer = v ?? selectedServer),
                 ),
@@ -185,12 +231,127 @@ class _DomainsScreenState extends State<DomainsScreen> {
     );
   }
 
+  Widget _buildServerChip(BuildContext context, ServerStatus s, {required bool selected}) {
+    final c = AppColors.of(context);
+    final textTheme = Theme.of(context).textTheme;
+    final relayText = s.capabilities.relayEnabled ? '中转开' : '仅 P2P';
+
+    return Material(
+      key: ValueKey('server_chip_${s.serverId}'),
+      color: selected ? c.accent.withValues(alpha: 0.14) : c.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(
+          color: selected ? c.accent.withValues(alpha: 0.5) : c.border,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: IntrinsicHeight(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Flexible(
+              child: Semantics(
+                button: true,
+                selected: selected,
+                child: Tooltip(
+                  message: selected
+                      ? '${s.baseUrl}\n已筛选该服务端，再次点击显示全部'
+                      : '${s.baseUrl}\n点击仅显示该服务端的域',
+                  child: InkWell(
+                    key: ValueKey('server_filter_${s.serverId}'),
+                    onTap: () => setState(() {
+                      _selectedServerId = selected ? null : s.serverId;
+                    }),
+                    hoverColor: c.accent.withValues(alpha: 0.08),
+                    splashColor: c.accent.withValues(alpha: 0.14),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(11, 6, 9, 6),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: s.connected ? c.success : c.textMuted,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              s.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: textTheme.labelLarge?.copyWith(
+                                fontWeight: FontWeight.w600,
+                                color: selected ? c.accent : c.textPrimary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          StatusPill(
+                            label: relayText,
+                            tone: s.capabilities.relayEnabled ? PillTone.success : PillTone.neutral,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: VerticalDivider(
+                width: 1,
+                thickness: 1,
+                color: selected ? c.accent.withValues(alpha: 0.3) : c.border,
+              ),
+            ),
+            Tooltip(
+              message: '删除服务端',
+              child: InkWell(
+                key: ValueKey('server_delete_${s.serverId}'),
+                onTap: () => _confirmRemoveServer(s),
+                hoverColor: c.dangerSoft,
+                splashColor: c.dangerSoft,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  child: Center(
+                    child: Icon(
+                      Icons.delete_outline_rounded,
+                      size: 16,
+                      color: c.dangerText,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = AppColors.of(context);
     final textTheme = Theme.of(context).textTheme;
     final servers = widget.state.status?.servers ?? const <ServerStatus>[];
     final domains = widget.state.domains;
+    final selectedServerId = _selectedServerId != null &&
+            servers.any((s) => s.serverId == _selectedServerId)
+        ? _selectedServerId
+        : null;
+    final selectedServer = selectedServerId == null
+        ? null
+        : servers.firstWhere((s) => s.serverId == selectedServerId);
+    final visibleDomains = selectedServerId == null
+        ? domains
+        : domains.where((d) => d.serverId == selectedServerId).toList();
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 22, 24, 20),
@@ -218,48 +379,20 @@ class _DomainsScreenState extends State<DomainsScreen> {
             ),
           ),
 
-          // 已接入服务端状态条
+          // 已接入服务端状态条（点击可按服务端筛选，再次点击恢复全部；右侧可直接删除服务端）
           if (servers.isNotEmpty) ...[
             Wrap(
               spacing: 8,
               runSpacing: 8,
-              children: servers.map((s) {
-                final relayText = s.capabilities.relayEnabled ? '中转开' : '仅 P2P';
-                return Tooltip(
-                  message: s.baseUrl,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: c.surface,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: c.border),
+              children: servers
+                  .map(
+                    (s) => _buildServerChip(
+                      context,
+                      s,
+                      selected: selectedServerId == s.serverId,
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: s.connected ? c.success : c.textMuted,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          s.name,
-                          style: textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(width: 8),
-                        StatusPill(
-                          label: relayText,
-                          tone: s.capabilities.relayEnabled ? PillTone.success : PillTone.neutral,
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }).toList(),
+                  )
+                  .toList(),
             ),
             const SizedBox(height: 14),
           ],
@@ -325,27 +458,51 @@ class _DomainsScreenState extends State<DomainsScreen> {
                       ],
                     ),
                   )
-                : ListView.separated(
-                    itemCount: domains.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 14),
-                    itemBuilder: (ctx, i) {
-                      final d = domains[i];
-                      final filteredShares = d.shares.where((sh) {
-                        if (_kindFilter != 'all') {
-                          if (_kindFilter == 'file' && sh.kind != 'file' && sh.kind != 'multi_file') {
-                            return false;
-                          } else if (_kindFilter != 'file' && sh.kind != _kindFilter) {
-                            return false;
-                          }
-                        }
-                        if (_keyword.isNotEmpty && !sh.title.toLowerCase().contains(_keyword)) {
-                          return false;
-                        }
-                        return true;
-                      }).toList();
+                : visibleDomains.isEmpty
+                    ? EmptyStateView(
+                        icon: Icons.hub_outlined,
+                        title: '「${selectedServer?.name ?? ''}」暂无已加入的域',
+                        description: '可以在该服务端加入或创建域，或再次点击上方服务端按钮查看全部域。',
+                        action: Wrap(
+                          spacing: 10,
+                          runSpacing: 8,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: () => setState(() => _selectedServerId = null),
+                              icon: const Icon(Icons.filter_alt_off_outlined, size: 18),
+                              label: const Text('显示全部'),
+                            ),
+                            FilledButton.icon(
+                              onPressed: _showJoinDomainDialog,
+                              icon: const Icon(Icons.group_add_rounded, size: 18),
+                              label: const Text('加入或创建域'),
+                            ),
+                          ],
+                        ),
+                      )
+                    : ListView.separated(
+                        itemCount: visibleDomains.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 14),
+                        itemBuilder: (ctx, i) {
+                          final d = visibleDomains[i];
+                          final filteredShares = d.shares.where((sh) {
+                            if (_kindFilter != 'all') {
+                              if (_kindFilter == 'file' && sh.kind != 'file' && sh.kind != 'multi_file') {
+                                return false;
+                              } else if (_kindFilter != 'file' && sh.kind != _kindFilter) {
+                                return false;
+                              }
+                            }
+                            if (_keyword.isNotEmpty && !sh.title.toLowerCase().contains(_keyword)) {
+                              return false;
+                            }
+                            return true;
+                          }).toList();
 
-                      return Material(
-                        color: c.surface,
+                          return Material(
+                            key: ValueKey('${d.serverId}:${d.domainName}'),
+                            color: c.surface,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(14),
                           side: BorderSide(color: c.border),
@@ -363,7 +520,7 @@ class _DomainsScreenState extends State<DomainsScreen> {
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 Text(d.domainName, style: textTheme.titleMedium),
-                                StatusPill(label: d.serverName, tone: PillTone.neutral),
+                                StatusPill(label: d.serverName, tone: PillTone.neutral, truncate: true),
                                 if (d.hasPassword)
                                   const StatusPill(
                                     label: '加密域',

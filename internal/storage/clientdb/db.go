@@ -489,6 +489,38 @@ func (d *DB) DeleteShareTargetsByServer(ctx context.Context, shareID, serverID s
 	return err
 }
 
+func (d *DB) DeleteShareTarget(ctx context.Context, shareID, serverID, domainName string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, err := d.sqlDB.ExecContext(ctx, `DELETE FROM local_share_targets WHERE share_id = ? AND server_id = ? AND domain_name = ?`, shareID, serverID, domainName)
+	return err
+}
+
+// ListShareIDsOnlyOnServer 查询仅发布在指定服务端（移除该服务端后将变为 0 目标）的本地分享 ID 列表。
+func (d *DB) ListShareIDsOnlyOnServer(ctx context.Context, serverID string) ([]string, error) {
+	rows, err := d.sqlDB.QueryContext(ctx, `
+		SELECT DISTINCT t1.share_id
+		FROM local_share_targets t1
+		WHERE t1.server_id = ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM local_share_targets t2
+			WHERE t2.share_id = t1.share_id AND t2.server_id != ?
+		  )`, serverID, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (d *DB) ListShareTargets(ctx context.Context, shareID string) ([]ShareTargetRecord, error) {
 	rows, err := d.sqlDB.QueryContext(ctx, `
 		SELECT share_id, server_id, domain_name, share_token, share_base_url, share_url, sync_state, last_error, updated_at

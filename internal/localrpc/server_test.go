@@ -15,9 +15,10 @@ import (
 
 func TestLocalRPCSecurityAndSettings(t *testing.T) {
 	eng, err := core.New(core.Options{
-		DataDir:    t.TempDir(),
-		Nickname:   "初始昵称",
-		DisableLAN: true,
+		DataDir:              t.TempDir(),
+		Nickname:             "初始昵称",
+		DisableLAN:           true,
+		DisableDefaultServer: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -109,4 +110,71 @@ func TestLocalRPCSecurityAndSettings(t *testing.T) {
 		t.Fatalf("非法 action 应返回 400，实际: %d", rBadAct.StatusCode)
 	}
 	_ = rBadAct.Body.Close()
+
+	// 验证 DELETE /local/v1/servers 默认保留本地孤儿分享，以及 delete_orphan_shares=true 同步清理
+	_ = eng.DB().SaveServer(context.Background(), &clientdb.ServerRecord{
+		ServerID: "srv-keep", Name: "keep-srv", BaseURL: "https://keep.example.com", Enabled: true, CreatedAt: nowMs,
+	})
+	_ = eng.DB().SaveLocalShare(context.Background(), &clientdb.LocalShareRecord{
+		ShareID: "sh-keep", Kind: "text", Title: "保留分享", ManifestJSON: `{}`,
+		VisibilityMode: "link_only", TTLPreset: "7d", Status: "active", CreatedAt: nowMs, UpdatedAt: nowMs,
+	})
+	_ = eng.DB().SaveShareTarget(context.Background(), &clientdb.ShareTargetRecord{
+		ShareID: "sh-keep", ServerID: "srv-keep", DomainName: "",
+		ShareToken: "t1", ShareBaseURL: "https://keep.example.com/s/t1", ShareURL: "https://keep.example.com/s/t1",
+		SyncState: "synced", UpdatedAt: nowMs,
+	})
+	reqDelKeep, _ := http.NewRequest("DELETE", base+"/local/v1/servers?id=srv-keep", nil)
+	reqDelKeep.Header.Set("Authorization", "Bearer "+hs.Token)
+	rDelKeep, err := http.DefaultClient.Do(reqDelKeep)
+	if err != nil || rDelKeep.StatusCode != http.StatusOK {
+		t.Fatalf("默认删除服务端失败: %v %v", rDelKeep, err)
+	}
+	_ = rDelKeep.Body.Close()
+	if sh, _ := eng.DB().GetLocalShare(context.Background(), "sh-keep"); sh == nil {
+		t.Fatalf("默认移除服务端时应保留本地分享记录以便迁移")
+	}
+
+	_ = eng.DB().SaveServer(context.Background(), &clientdb.ServerRecord{
+		ServerID: "srv-drop", Name: "drop-srv", BaseURL: "https://drop.example.com", Enabled: true, CreatedAt: nowMs,
+	})
+	_ = eng.DB().SaveLocalShare(context.Background(), &clientdb.LocalShareRecord{
+		ShareID: "sh-drop", Kind: "text", Title: "清理分享", ManifestJSON: `{}`,
+		VisibilityMode: "link_only", TTLPreset: "7d", Status: "active", CreatedAt: nowMs, UpdatedAt: nowMs,
+	})
+	_ = eng.DB().SaveShareTarget(context.Background(), &clientdb.ShareTargetRecord{
+		ShareID: "sh-drop", ServerID: "srv-drop", DomainName: "",
+		ShareToken: "t2", ShareBaseURL: "https://drop.example.com/s/t2", ShareURL: "https://drop.example.com/s/t2",
+		SyncState: "synced", UpdatedAt: nowMs,
+	})
+	reqDelDrop, _ := http.NewRequest("DELETE", base+"/local/v1/servers?id=srv-drop&delete_orphan_shares=true", nil)
+	reqDelDrop.Header.Set("Authorization", "Bearer "+hs.Token)
+	rDelDrop, err := http.DefaultClient.Do(reqDelDrop)
+	if err != nil || rDelDrop.StatusCode != http.StatusOK {
+		t.Fatalf("带清理参数删除服务端失败: %v %v", rDelDrop, err)
+	}
+	_ = rDelDrop.Body.Close()
+	if sh, _ := eng.DB().GetLocalShare(context.Background(), "sh-drop"); sh != nil {
+		t.Fatalf("delete_orphan_shares=true 时应同步清理仅关联该服务端的本地分享")
+	}
+
+	// 验证 republish-batch 空列表返回 400
+	reqBatchEmpty, _ := http.NewRequest("POST", base+"/local/v1/shares/republish-batch", bytes.NewBufferString(`{"share_ids":[]}`))
+	reqBatchEmpty.Header.Set("Authorization", "Bearer "+hs.Token)
+	reqBatchEmpty.Header.Set("Content-Type", "application/json")
+	rBatchEmpty, err := http.DefaultClient.Do(reqBatchEmpty)
+	if err != nil || rBatchEmpty.StatusCode != http.StatusBadRequest {
+		t.Fatalf("空批量重发请求应返回 400，实际: %v %v", rBatchEmpty, err)
+	}
+	_ = rBatchEmpty.Body.Close()
+
+	// 验证 republish 不存在的 share_id 返回 404
+	reqRepubMissing, _ := http.NewRequest("POST", base+"/local/v1/shares/republish", bytes.NewBufferString(`{"share_id":"not-exist"}`))
+	reqRepubMissing.Header.Set("Authorization", "Bearer "+hs.Token)
+	reqRepubMissing.Header.Set("Content-Type", "application/json")
+	rRepubMissing, err := http.DefaultClient.Do(reqRepubMissing)
+	if err != nil || rRepubMissing.StatusCode != http.StatusNotFound {
+		t.Fatalf("重发不存在的分享应返回 404，实际: %v %v", rRepubMissing, err)
+	}
+	_ = rRepubMissing.Body.Close()
 }

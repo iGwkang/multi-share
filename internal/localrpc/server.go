@@ -167,7 +167,10 @@ func (s *Server) buildMux() *http.ServeMux {
 		writeJSON(w, http.StatusOK, rec)
 	})
 	mux.HandleFunc("DELETE /local/v1/servers", func(w http.ResponseWriter, r *http.Request) {
-		if err := eng.RemoveServer(r.Context(), r.URL.Query().Get("id")); err != nil {
+		delOrphans := r.URL.Query().Get("delete_orphan_shares") == "true" || r.URL.Query().Get("delete_orphan_shares") == "1"
+		if err := eng.RemoveServerWithOptions(r.Context(), r.URL.Query().Get("id"), core.RemoveServerOptions{
+			DeleteOrphanShares: delOrphans,
+		}); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -278,6 +281,32 @@ func (s *Server) buildMux() *http.ServeMux {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("POST /local/v1/shares/republish", func(w http.ResponseWriter, r *http.Request) {
+		var opts core.RepublishShareOptions
+		if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := eng.RepublishShare(r.Context(), opts)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("POST /local/v1/shares/republish-batch", func(w http.ResponseWriter, r *http.Request) {
+		var opts core.BatchRepublishOptions
+		if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := eng.BatchRepublishShares(r.Context(), opts)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	mux.HandleFunc("POST /local/v1/links/inspect", func(w http.ResponseWriter, r *http.Request) {

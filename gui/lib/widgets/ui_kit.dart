@@ -47,6 +47,7 @@ class StatusPill extends StatelessWidget {
   final PillTone tone;
   final IconData? icon;
   final bool showDot;
+  final bool truncate;
 
   const StatusPill({
     super.key,
@@ -54,6 +55,7 @@ class StatusPill extends StatelessWidget {
     this.tone = PillTone.neutral,
     this.icon,
     this.showDot = false,
+    this.truncate = false,
   });
 
   @override
@@ -90,13 +92,26 @@ class StatusPill extends StatelessWidget {
             Icon(icon, size: 13, color: fg),
             const SizedBox(width: 4),
           ],
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  color: fg,
-                  fontWeight: FontWeight.w500,
-                ),
-          ),
+          if (truncate)
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: fg,
+                      fontWeight: FontWeight.w500,
+                    ),
+              ),
+            )
+          else
+            Text(
+              label,
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: fg,
+                    fontWeight: FontWeight.w500,
+                  ),
+            ),
         ],
       ),
     );
@@ -308,4 +323,77 @@ IconData platformIcon(String platform) {
   if (p.contains('android')) return Icons.phone_android_rounded;
   if (p.contains('ios')) return Icons.phone_iphone_rounded;
   return Icons.devices_rounded;
+}
+
+/// 弹出移除服务端确认框（域与发现页与设置页共用，确保文案与交互一致）。
+/// 默认保留仅关联该服务端的本地分享记录（标记为「未发布」便于迁移），可选勾选同步删除。
+Future<({bool confirmed, bool deleteOrphanShares})> showConfirmRemoveServerDialog(
+  BuildContext context,
+  String serverName, {
+  int orphanShareCount = 0,
+}) async {
+  var deleteOrphans = false;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (dctx) => StatefulBuilder(
+      builder: (dctx, setLocal) {
+        final c = AppColors.of(dctx);
+        final textTheme = Theme.of(dctx).textTheme;
+        return AlertDialog(
+          title: const Text('移除服务端'),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('确定移除服务端「$serverName」吗？移除后该服务端上的域连接将被断开。'),
+                if (orphanShareCount > 0) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: c.warningSoft,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: c.warning.withValues(alpha: 0.4)),
+                    ),
+                    child: Text(
+                      '有 $orphanShareCount 条本地分享仅发布在该服务端上。默认会保留本地记录并标记为「未发布」，方便后续一键迁移到新服务端。',
+                      style: textTheme.bodySmall?.copyWith(color: c.warningText),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  CheckboxListTile(
+                    key: const Key('checkbox_delete_orphan_shares'),
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: deleteOrphans,
+                    onChanged: (v) => setLocal(() => deleteOrphans = v ?? false),
+                    title: Text(
+                      '同时删除这 $orphanShareCount 条仅关联该服务端的本地分享记录',
+                      style: textTheme.bodySmall,
+                    ),
+                    subtitle: Text(
+                      '不会删除本机原始文件；若原服务端仍在线将顺带撤回远端链接',
+                      style: textTheme.labelSmall?.copyWith(color: c.textMuted),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dctx).pop(false), child: const Text('取消')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: c.danger),
+              onPressed: () => Navigator.of(dctx).pop(true),
+              child: const Text('确认移除'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+  return (confirmed: ok == true, deleteOrphanShares: ok == true && deleteOrphans);
 }

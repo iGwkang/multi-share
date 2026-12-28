@@ -228,6 +228,28 @@ function fail(msg) {
   if (!goTomb || goTomb !== tsTomb || goTomb !== wrTomb) {
     fail(`默认 share.tombstone_ttl_days 不一致: Go=${goTomb}, Workers config.ts=${tsTomb}, wrangler.jsonc=${wrTomb}`);
   }
+
+  // 默认内置公开 STUN 列表三方一致性校验（Go config.go <-> Workers config.ts <-> wrangler.jsonc）
+  const goStunBlock = /func\s+DefaultPublicICEServers\(\)[\s\S]*?\n\}/.exec(goCfg)?.[0] ?? "";
+  const goStuns = [...goStunBlock.matchAll(/"(stun:[^"]+)"/g)].map((m) => m[1]);
+  const tsStunBlock = /const\s+DEFAULT_PUBLIC_ICE_SERVERS\b[\s\S]*?\];/.exec(tsCfg)?.[0] ?? "";
+  const tsStuns = [...tsStunBlock.matchAll(/"(stun:[^"]+)"/g)].map((m) => m[1]);
+  const wrStunRaw = /"MSHARE_ICE_SERVERS_JSON"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(wrangler)?.[1];
+  let wrStuns = [];
+  if (wrStunRaw) {
+    try {
+      const parsed = JSON.parse(JSON.parse(`"${wrStunRaw}"`));
+      if (Array.isArray(parsed)) {
+        wrStuns = parsed.flatMap((item) => (Array.isArray(item?.urls) ? item.urls : []));
+      }
+    } catch {
+      fail("wrangler.jsonc 中 MSHARE_ICE_SERVERS_JSON 无法解析为合法 JSON");
+    }
+  }
+  const goStunSig = JSON.stringify(goStuns);
+  if (goStuns.length === 0 || goStunSig !== JSON.stringify(tsStuns) || goStunSig !== JSON.stringify(wrStuns)) {
+    fail(`默认内置公开 STUN 列表不一致: Go=${goStunSig}, Workers config.ts=${JSON.stringify(tsStuns)}, wrangler.jsonc=${JSON.stringify(wrStuns)}`);
+  }
 }
 
 if (failures.length > 0) {

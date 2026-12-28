@@ -94,8 +94,12 @@ class LocalApiClient {
     });
   }
 
-  Future<void> removeServer(String idOrName) async {
-    await _request('DELETE', '/local/v1/servers?id=${Uri.encodeQueryComponent(idOrName)}');
+  Future<void> removeServer(String idOrName, {bool deleteOrphanShares = false}) async {
+    final q = StringBuffer('id=${Uri.encodeQueryComponent(idOrName)}');
+    if (deleteOrphanShares) {
+      q.write('&delete_orphan_shares=true');
+    }
+    await _request('DELETE', '/local/v1/servers?$q');
   }
 
   Future<List<DomainView>> listDomains() async {
@@ -165,6 +169,16 @@ class LocalApiClient {
       'share_id': shareId,
       'paths': paths,
     });
+  }
+
+  Future<PublishResult> republishShare(RepublishShareOptions opts) async {
+    final j = await _request('POST', '/local/v1/shares/republish', body: opts.toJson());
+    return PublishResult.fromJson(j);
+  }
+
+  Future<BatchRepublishResult> batchRepublishShares(BatchRepublishOptions opts) async {
+    final j = await _request('POST', '/local/v1/shares/republish-batch', body: opts.toJson());
+    return BatchRepublishResult.fromJson(j);
   }
 
   Future<LinkInspection> inspectLink({

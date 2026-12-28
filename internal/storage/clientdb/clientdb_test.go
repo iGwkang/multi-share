@@ -57,4 +57,40 @@ func TestClientDBBasicCRUD(t *testing.T) {
 	if err != nil || len(targets) != 1 || targets[0].ShareURL != "https://s1.example.com/s/tok#k=xyz" {
 		t.Fatalf("目标查询异常: %+v err=%v", targets, err)
 	}
+
+	// 验证 ListShareIDsOnlyOnServer 与 DeleteShareTarget
+	if err := db.SaveServer(ctx, &ServerRecord{
+		ServerID: "srv-2", Name: "备服", BaseURL: "https://s2.example.com",
+		Enabled: true, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveLocalShare(ctx, &LocalShareRecord{
+		ShareID: "sh-2", Kind: "text", Title: "multi", ManifestJSON: `{}`,
+		VisibilityMode: "link_only", TTLPreset: "7d", Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.SaveShareTarget(ctx, &ShareTargetRecord{
+		ShareID: "sh-2", ServerID: "srv-1", DomainName: "",
+		ShareToken: "tok2a", ShareBaseURL: "https://s1.example.com/s/tok2a",
+		ShareURL: "https://s1.example.com/s/tok2a", SyncState: "synced", UpdatedAt: now,
+	})
+	_ = db.SaveShareTarget(ctx, &ShareTargetRecord{
+		ShareID: "sh-2", ServerID: "srv-2", DomainName: "",
+		ShareToken: "tok2b", ShareBaseURL: "https://s2.example.com/s/tok2b",
+		ShareURL: "https://s2.example.com/s/tok2b", SyncState: "synced", UpdatedAt: now,
+	})
+
+	onlyOnSrv1, err := db.ListShareIDsOnlyOnServer(ctx, "srv-1")
+	if err != nil || len(onlyOnSrv1) != 1 || onlyOnSrv1[0] != "sh-1" {
+		t.Fatalf("期望仅在 srv-1 的分享为 [sh-1]，实际: %+v err=%v", onlyOnSrv1, err)
+	}
+	if err := db.DeleteShareTarget(ctx, "sh-1", "srv-1", "room-a"); err != nil {
+		t.Fatal(err)
+	}
+	afterDel, err := db.ListShareTargets(ctx, "sh-1")
+	if err != nil || len(afterDel) != 0 {
+		t.Fatalf("删除单个域目标后应为 0 条，实际: %+v err=%v", afterDel, err)
+	}
 }

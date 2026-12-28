@@ -8,7 +8,7 @@ import (
 )
 
 func TestMobileStartStatusStop(t *testing.T) {
-	bannerJSON, err := Start(t.TempDir(), `{"nickname":"测试手机","platform":"android","disable_lan":true}`)
+	bannerJSON, err := Start(t.TempDir(), `{"nickname":"测试手机","platform":"android","disable_lan":true,"disable_default_server":true}`)
 	if err != nil {
 		t.Fatalf("Start 失败: %v", err)
 	}

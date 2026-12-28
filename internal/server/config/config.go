@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -99,6 +100,17 @@ type LogConfig struct {
 	Format string `yaml:"format"`
 }
 
+// DefaultPublicICEServers 返回服务端默认内置的公开 STUN 列表（兼顾国内低延迟与海外高可用，与 workers-server 严格同步）。
+func DefaultPublicICEServers() []protocol.ICEServer {
+	return []protocol.ICEServer{
+		{URLs: []string{"stun:stun.cloudflare.com:3478"}},
+		{URLs: []string{"stun:stun.chat.bilibili.com:3478"}},
+		{URLs: []string{"stun:stun.l.google.com:19302"}},
+		{URLs: []string{"stun:stun1.l.google.com:19302"}},
+		{URLs: []string{"stun:global.stun.twilio.com:3478"}},
+	}
+}
+
 // DefaultConfig 返回安全默认配置（trust_proxy_headers=false, relay.enabled=false）。
 func DefaultConfig() *Config {
 	return &Config{
@@ -140,8 +152,9 @@ func DefaultConfig() *Config {
 			MaxConcurrentSessions: 32,
 		},
 		STUN: STUNConfig{
-			Enabled: true,
-			Listen:  ":3478",
+			Enabled:            true,
+			Listen:             ":3478",
+			ExternalICEServers: DefaultPublicICEServers(),
 		},
 		Admin: AdminConfig{
 			Enabled:    false,
@@ -240,6 +253,13 @@ func (c *Config) ApplyEnv() error {
 	}
 	if v := os.Getenv("MSHARE_STUN_LISTEN"); v != "" {
 		c.STUN.Listen = v
+	}
+	if v, ok := os.LookupEnv("MSHARE_ICE_SERVERS_JSON"); ok && strings.TrimSpace(v) != "" {
+		var list []protocol.ICEServer
+		if err := json.Unmarshal([]byte(v), &list); err != nil {
+			return fmt.Errorf("MSHARE_ICE_SERVERS_JSON 无效: %w", err)
+		}
+		c.STUN.ExternalICEServers = list
 	}
 	if v := os.Getenv("MSHARE_ADMIN_ENABLED"); v != "" {
 		c.Admin.Enabled = parseBool(v)

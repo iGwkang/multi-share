@@ -29,7 +29,7 @@
 ### 平台差异白名单（保持明确区分，勿强行拉平）
 
 1. **服务端内部口令哈希**：Go 服务端使用 Argon2id（64 MiB）；Cloudflare Workers 单 Isolate 内存上限 128 MiB，因此 `workers-server/src/crypto/password.ts` 对服务端内部落库哈希（`domains.password_hash`、`shares.passcode_hash`、`admin.password_hash`）使用 Web Crypto 原生 `PBKDF2-SHA256`（`100,000` 次迭代）。该哈希仅服务端自存自验，不出现在网络协议中，与 Go / Flutter / Web 客户端 100% 互通。
-2. **STUN 服务**：Workers 不支持监听 UDP `:3478`，固定 `stun.enabled = false`，默认通过 `MSHARE_ICE_SERVERS_JSON` 下发 `stun:stun.cloudflare.com:3478`（可按需配置外部 STUN/TURN）。
+2. **STUN 服务**：Workers 不支持监听 UDP `:3478`，固定 `stun.enabled = false`，与 Go 服务端同步默认内置 5 组公开 STUN（`stun.cloudflare.com:3478`、`stun.chat.bilibili.com:3478`、`stun.l.google.com:19302`、`stun1.l.google.com:19302`、`global.stun.twilio.com:3478`，可通过 `MSHARE_ICE_SERVERS_JSON` 按需覆盖或追加外部 TURN）。
 3. **休眠状态持久化**：`workers-server` 在 DO SQLite 中额外维护 `_cf_*` 前缀内部辅助表，确保 Durable Object 休眠唤醒后不丢失票据、管理会话、限频与幂等预扣记录。
 
 ## 改动服务端后的必跑校验

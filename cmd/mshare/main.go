@@ -85,6 +85,7 @@ func main() {
 		newDomainCmd(),
 		newShareCmd(),
 		newListCmd(),
+		newRepublishCmd(),
 		newRenewCmd(),
 		newRmCmd(),
 		newGetCmd(),
@@ -147,22 +148,26 @@ func newServerCmd() *cobra.Command {
 	}
 	ls.Flags().BoolVar(&asJSON, "json", false, "以 JSON 格式输出")
 
+	var deleteShares bool
 	rm := &cobra.Command{
 		Use:   "rm <name-or-id>",
-		Short: "删除已配置服务端",
+		Short: "删除已配置服务端（默认保留本地分享记录以便迁移）",
 		Args:  cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
-			eng, err := openEngine(false)
+			eng, err := openEngine(deleteShares)
 			if err != nil {
 				printErrAndExit(err)
 			}
 			defer eng.Close()
-			if err := eng.RemoveServer(context.Background(), args[0]); err != nil {
+			if err := eng.RemoveServerWithOptions(context.Background(), args[0], core.RemoveServerOptions{
+				DeleteOrphanShares: deleteShares,
+			}); err != nil {
 				printErrAndExit(err)
 			}
 			fmt.Println("已删除服务端:", args[0])
 		},
 	}
+	rm.Flags().BoolVar(&deleteShares, "delete-shares", false, "同时删除仅关联该服务端的本地分享记录")
 
 	status := &cobra.Command{
 		Use:   "status [name-or-id]",
@@ -439,16 +444,153 @@ func newListCmd() *cobra.Command {
 			if err != nil {
 				printErrAndExit(err)
 			}
+			for i := range list {
+				targets, _ := eng.DB().ListShareTargets(context.Background(), list[i].ShareID)
+				list[i].Targets = targets
+			}
 			if asJSON {
 				_ = json.NewEncoder(os.Stdout).Encode(list)
 				return
 			}
 			for _, s := range list {
-				fmt.Printf("%s\t%s\t%s\t%s\t%dB\n", s.ShareID, s.Status, s.Kind, s.Title, s.TotalSize)
+				targetInfo := fmt.Sprintf("urls=%d", len(s.Targets))
+				if len(s.Targets) == 0 {
+					targetInfo = "未发布(urls=0)"
+				}
+				fmt.Printf("%s\t%s\t%s\t%s\t%s\t%dB\n", s.ShareID, s.Status, targetInfo, s.Kind, s.Title, s.TotalSize)
 			}
 		},
 	}
 	cmd.Flags().StringVar(&statusFilter, "status", "all", "过滤状态: active|expired|all")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "以 JSON 格式输出")
+	return cmd
+}
+
+func newRepublishCmd() *cobra.Command {
+	var scope, domainsCSV, serversCSV, ttl string
+	var allUnpublished, asJSON bool
+	cmd := &cobra.Command{
+		Use:   "republish [share-id...]",
+		Short: "将本地既有分享重新发布到指定服务端或域（支持单条与批量）",
+		Run: func(cmd *cobra.Command, args []string) {
+			eng, err := openEngine(true)
+			if err != nil {
+				printErrAndExit(err)
+			}
+			defer eng.Close()
+			ctx := context.Background()
+
+			shareIDs := append([]string(nil), args...)
+			if allUnpublished {
+				list, err := eng.DB().ListLocalShares(ctx, "all")
+				if err != nil {
+					printErrAndExit(err)
+				}
+				seen := make(map[string]bool, len(shareIDs))
+				for _, id := range shareIDs {
+					seen[id] = true
+				}
+				for _, s := range list {
+					if s.Status == "source_missing" || s.Status == "source_modified" {
+						continue
+					}
+					targets, _ := eng.DB().ListShareTargets(ctx, s.ShareID)
+					if len(targets) == 0 && !seen[s.ShareID] {
+						seen[s.ShareID] = true
+						shareIDs = append(shareIDs, s.ShareID)
+					}
+				}
+			}
+			if len(shareIDs) == 0 {
+				printErrAndExit(errors.New("请指定至少一个 share-id，或使用 --all-unpublished 自动选择全部未发布分享"))
+			}
+
+			vis := ""
+			switch strings.ToLower(strings.TrimSpace(scope)) {
+			case "":
+				vis = ""
+			case "all", protocol.VisibilityAllDomains:
+				vis = protocol.VisibilityAllDomains
+			case "domains", protocol.VisibilitySelectedDomains:
+				vis = protocol.VisibilitySelectedDomains
+			case "link", protocol.VisibilityLinkOnly:
+				vis = protocol.VisibilityLinkOnly
+			default:
+				printErrAndExit(errors.New("无效的 --scope，仅支持 all|domains|link"))
+			}
+			var domains, servers []string
+			if domainsCSV != "" {
+				for _, d := range strings.Split(domainsCSV, ",") {
+					if s := strings.TrimSpace(d); s != "" {
+						domains = append(domains, s)
+					}
+				}
+			}
+			if serversCSV != "" {
+				for _, sv := range strings.Split(serversCSV, ",") {
+					if s := strings.TrimSpace(sv); s != "" {
+						servers = append(servers, s)
+					}
+				}
+			}
+
+			if len(shareIDs) == 1 && !allUnpublished {
+				res, err := eng.RepublishShare(ctx, core.RepublishShareOptions{
+					ShareID:        shareIDs[0],
+					VisibilityMode: vis,
+					Domains:        domains,
+					ServerIDs:      servers,
+					TTLPreset:      ttl,
+				})
+				if err != nil {
+					printErrAndExit(err)
+				}
+				if asJSON {
+					_ = json.NewEncoder(os.Stdout).Encode(res)
+					return
+				}
+				fmt.Printf("已重新发布分享：%s (%s)\n", res.Title, res.ShareID)
+				for _, u := range res.URLs {
+					fmt.Printf("  [%s] %s\n", u.ServerName, u.ShareURL)
+				}
+				for _, w := range res.Warnings {
+					fmt.Fprintf(os.Stderr, "警告: %s\n", w)
+				}
+				return
+			}
+
+			batchRes, err := eng.BatchRepublishShares(ctx, core.BatchRepublishOptions{
+				ShareIDs:       shareIDs,
+				VisibilityMode: vis,
+				Domains:        domains,
+				ServerIDs:      servers,
+				TTLPreset:      ttl,
+			})
+			if err != nil {
+				printErrAndExit(err)
+			}
+			if asJSON {
+				_ = json.NewEncoder(os.Stdout).Encode(batchRes)
+				return
+			}
+			fmt.Printf("批量重新发布完成：成功 %d 条，失败 %d 条\n", batchRes.Succeeded, batchRes.Failed)
+			for _, item := range batchRes.Results {
+				if item.OK {
+					fmt.Printf("  [成功] %s (%s)\n", item.Title, item.ShareID)
+					for _, u := range item.URLs {
+						fmt.Printf("    [%s] %s\n", u.ServerName, u.ShareURL)
+					}
+				} else {
+					fmt.Printf("  [失败] %s (%s): %s\n", item.Title, item.ShareID, item.Error)
+				}
+			}
+		},
+	}
+	cmd.Flags().StringVar(&scope, "scope", "", "覆盖可见范围: all|domains|link（留空沿用原设置）")
+	cmd.Flags().StringVar(&domainsCSV, "domains", "", "指定域（逗号分隔，支持 server::domain）")
+	cmd.Flags().StringVar(&serversCSV, "servers", "", "指定目标服务端（逗号分隔）")
+	cmd.Flags().StringVar(&ttl, "ttl", "", "可选覆盖有效期: 1d|3d|7d|30d|never")
+	cmd.Flags().BoolVar(&allUnpublished, "all-unpublished", false, "自动重新发布全部未发布（URL 数为 0）的活跃本地分享")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "以 JSON 格式输出")
 	return cmd
 }

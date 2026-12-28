@@ -261,6 +261,11 @@ class LocalShare {
     this.targets = const [],
   });
 
+  bool get isUnpublished => targets.isEmpty;
+
+  bool isOnlyOnServer(String serverId) =>
+      targets.isNotEmpty && targets.every((t) => t.serverId == serverId);
+
   factory LocalShare.fromJson(Map<String, dynamic> j) => LocalShare(
         shareId: (j['share_id'] ?? '') as String,
         kind: (j['kind'] ?? 'file') as String,
@@ -384,6 +389,7 @@ class UpdateShareOptions {
   final String title;
   final String visibilityMode;
   final List<String> domains;
+  final List<String>? serverIds;
   final String? passcode;
   final bool requireDomainAuth;
   final String authDomainName;
@@ -395,6 +401,7 @@ class UpdateShareOptions {
     required this.title,
     required this.visibilityMode,
     this.domains = const [],
+    this.serverIds,
     this.passcode,
     this.requireDomainAuth = false,
     this.authDomainName = '',
@@ -413,11 +420,111 @@ class UpdateShareOptions {
       'max_downloads': maxDownloads,
       'public_profile_visible': publicProfileVisible,
     };
+    if (serverIds != null) {
+      m['server_ids'] = serverIds;
+    }
     if (passcode != null) {
       m['passcode'] = passcode;
     }
     return m;
   }
+}
+
+class RepublishShareOptions {
+  final String shareId;
+  final String visibilityMode;
+  final List<String> domains;
+  final List<String> serverIds;
+  final String ttlPreset;
+
+  const RepublishShareOptions({
+    required this.shareId,
+    this.visibilityMode = '',
+    this.domains = const [],
+    this.serverIds = const [],
+    this.ttlPreset = '',
+  });
+
+  Map<String, dynamic> toJson() => {
+        'share_id': shareId,
+        'visibility_mode': visibilityMode,
+        'domains': domains,
+        'server_ids': serverIds,
+        'ttl_preset': ttlPreset,
+      };
+}
+
+class BatchRepublishOptions {
+  final List<String> shareIds;
+  final String visibilityMode;
+  final List<String> domains;
+  final List<String> serverIds;
+  final String ttlPreset;
+
+  const BatchRepublishOptions({
+    required this.shareIds,
+    this.visibilityMode = '',
+    this.domains = const [],
+    this.serverIds = const [],
+    this.ttlPreset = '',
+  });
+
+  Map<String, dynamic> toJson() => {
+        'share_ids': shareIds,
+        'visibility_mode': visibilityMode,
+        'domains': domains,
+        'server_ids': serverIds,
+        'ttl_preset': ttlPreset,
+      };
+}
+
+class BatchRepublishItemResult {
+  final String shareId;
+  final String title;
+  final bool ok;
+  final List<ShareURL> urls;
+  final List<String> warnings;
+  final String error;
+
+  const BatchRepublishItemResult({
+    required this.shareId,
+    required this.title,
+    required this.ok,
+    this.urls = const [],
+    this.warnings = const [],
+    this.error = '',
+  });
+
+  factory BatchRepublishItemResult.fromJson(Map<String, dynamic> j) => BatchRepublishItemResult(
+        shareId: (j['share_id'] ?? '') as String,
+        title: (j['title'] ?? '') as String,
+        ok: (j['ok'] ?? false) as bool,
+        urls: ((j['urls'] as List?) ?? const [])
+            .map((e) => ShareURL.fromJson(e as Map<String, dynamic>))
+            .toList(),
+        warnings: ((j['warnings'] as List?) ?? const []).cast<String>(),
+        error: (j['error'] ?? '') as String,
+      );
+}
+
+class BatchRepublishResult {
+  final int succeeded;
+  final int failed;
+  final List<BatchRepublishItemResult> results;
+
+  const BatchRepublishResult({
+    required this.succeeded,
+    required this.failed,
+    required this.results,
+  });
+
+  factory BatchRepublishResult.fromJson(Map<String, dynamic> j) => BatchRepublishResult(
+        succeeded: ((j['succeeded'] ?? 0) as num).toInt(),
+        failed: ((j['failed'] ?? 0) as num).toInt(),
+        results: ((j['results'] as List?) ?? const [])
+            .map((e) => BatchRepublishItemResult.fromJson(e as Map<String, dynamic>))
+            .toList(),
+      );
 }
 
 class ShareURL {

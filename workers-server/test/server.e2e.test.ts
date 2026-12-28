@@ -612,4 +612,22 @@ describe("MultiShareHub E2E", () => {
     expect(rAdminOn.status).toBe(200);
     expect(await rAdminOn.text()).toBe("<html>ADMIN</html>");
   });
+
+  it("默认公共信息接口应下发内置的 5 组公开 STUN 服务", async () => {
+    const harness = new TestHubHarness({});
+    try {
+      const res = await harness.fetch("/api/v1/public/info");
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.ice_servers).toEqual([
+        { urls: ["stun:stun.cloudflare.com:3478"] },
+        { urls: ["stun:stun.chat.bilibili.com:3478"] },
+        { urls: ["stun:stun.l.google.com:19302"] },
+        { urls: ["stun:stun1.l.google.com:19302"] },
+        { urls: ["stun:global.stun.twilio.com:3478"] },
+      ]);
+    } finally {
+      harness.close();
+    }
+  });
 });

@@ -37,7 +37,8 @@ func startTestServer(t *testing.T, modify func(*config.Config)) (*server.App, st
 	cfg.Server.DataDir = dir
 	cfg.Server.DBPath = filepath.Join(dir, "srv.db")
 	cfg.Server.GCInterval = "1h"
-	cfg.STUN.Enabled = false // 单机回环测试直接用 host candidate
+	cfg.STUN.Enabled = false         // 单机回环测试直接用 host candidate
+	cfg.STUN.ExternalICEServers = nil // 避免本地测试向公网公开 STUN 发包
 	if modify != nil {
 		modify(cfg)
 	}
@@ -64,10 +65,11 @@ func startTestServer(t *testing.T, modify func(*config.Config)) (*server.App, st
 func startTestClient(t *testing.T, nick string, disableP2P bool) *core.Engine {
 	t.Helper()
 	eng, err := core.New(core.Options{
-		DataDir:    t.TempDir(),
-		Nickname:   nick,
-		DisableLAN: true,
-		DisableP2P: disableP2P,
+		DataDir:              t.TempDir(),
+		Nickname:             nick,
+		DisableLAN:           true,
+		DisableP2P:           disableP2P,
+		DisableDefaultServer: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -424,6 +426,7 @@ func TestE2EMShareCoreSubprocessHandshake(t *testing.T) {
 	}
 
 	cmd := exec.Command(binPath, "--data-dir", t.TempDir())
+	cmd.Env = append(os.Environ(), "MSHARE_DISABLE_DEFAULT_SERVER=1")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -505,9 +508,10 @@ func TestE2ELANFirstRoutingAndFallback(t *testing.T) {
 
 	// 发布端开启真实 LAN TLS 服务
 	pub, err := core.New(core.Options{
-		DataDir:    t.TempDir(),
-		Nickname:   "LAN发布端",
-		DisableLAN: false,
+		DataDir:              t.TempDir(),
+		Nickname:             "LAN发布端",
+		DisableLAN:           false,
+		DisableDefaultServer: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -519,10 +523,11 @@ func TestE2ELANFirstRoutingAndFallback(t *testing.T) {
 
 	disc := &mockLANDiscovery{}
 	recv, err := core.New(core.Options{
-		DataDir:      t.TempDir(),
-		Nickname:     "LAN接收端",
-		DisableLAN:   false,
-		LANDiscovery: disc,
+		DataDir:              t.TempDir(),
+		Nickname:             "LAN接收端",
+		DisableLAN:           false,
+		DisableDefaultServer: true,
+		LANDiscovery:         disc,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -766,5 +771,155 @@ func TestE2ESourceModifiedShareUpdateAndBreakpointResume(t *testing.T) {
 	inspUpdated, _, err := recv.InspectLink(ctx, res.URLs[0].ShareBaseURL, "", "", "")
 	if err != nil || inspUpdated.DecryptedName != "更新后的标题" {
 		t.Fatalf("UpdateShare 后远端标题未更新: %+v err=%v", inspUpdated, err)
+	}
+}
+
+func TestE2EServerRemovalAndShareRepublishMigration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 1. 启动旧服务端 S1 与新服务端 S2
+	_, s1URL, stopS1 := startTestServer(t, func(cfg *config.Config) {
+		cfg.Relay.Enabled = true
+	})
+	defer stopS1()
+	_, s2URL, stopS2 := startTestServer(t, func(cfg *config.Config) {
+		cfg.Relay.Enabled = true
+	})
+	defer stopS2()
+
+	pub := startTestClient(t, "迁移发布端", true)
+	recv := startTestClient(t, "迁移接收端", true)
+	s1ID := connectClient(t, pub, s1URL, "旧服务端")
+	if _, err := pub.JoinDomain(ctx, s1ID, "old-room", "old-pwd"); err != nil {
+		t.Fatalf("加入旧域失败: %v", err)
+	}
+
+	// 2. 在 S1 发布三条分享：link_only 文件、all_domains 文本、selected_domains 文件
+	fileA := filepath.Join(t.TempDir(), "app-release.apk")
+	if err := os.WriteFile(fileA, []byte("APK-BINARY-PAYLOAD-FOR-MIGRATION"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resLink, err := pub.PublishShare(ctx, core.PublishOptions{
+		Kind:           protocol.KindFile,
+		Paths:          []string{fileA},
+		Title:          "app-release.apk",
+		TTLPreset:      "never",
+		VisibilityMode: protocol.VisibilityLinkOnly,
+		ServerIDs:      []string{s1ID},
+	})
+	if err != nil || len(resLink.URLs) != 1 {
+		t.Fatalf("发布 link_only 失败: %+v err=%v", resLink, err)
+	}
+
+	resAll, err := pub.PublishShare(ctx, core.PublishOptions{
+		Kind:           protocol.KindText,
+		Text:           "跨服务端迁移测试文本",
+		Title:          "迁移笔记",
+		TTLPreset:      "7d",
+		VisibilityMode: protocol.VisibilityAllDomains,
+		E2EE:           true,
+	})
+	if err != nil || len(resAll.URLs) != 1 {
+		t.Fatalf("发布 all_domains E2EE 失败: %+v err=%v", resAll, err)
+	}
+
+	resSel, err := pub.PublishShare(ctx, core.PublishOptions{
+		Kind:           protocol.KindText,
+		Text:           "指定域迁移测试",
+		Title:          "指定域条目",
+		TTLPreset:      "7d",
+		VisibilityMode: protocol.VisibilitySelectedDomains,
+		Domains:        []string{s1ID + "::old-room"},
+	})
+	if err != nil || len(resSel.URLs) != 1 {
+		t.Fatalf("发布 selected_domains 失败: %+v err=%v", resSel, err)
+	}
+
+	// 3. 退出唯一域 old-room：验证 selected_domains 与 all_domains 目标同步清空，link_only 保持不受影响
+	if err := pub.LeaveDomain(ctx, s1ID, "old-room"); err != nil {
+		t.Fatalf("退出旧域失败: %v", err)
+	}
+	if ts, _ := pub.DB().ListShareTargets(ctx, resSel.ShareID); len(ts) != 0 {
+		t.Fatalf("退出唯一域后 selected_domains 本地目标应清空，实际: %+v", ts)
+	}
+	if ts, _ := pub.DB().ListShareTargets(ctx, resAll.ShareID); len(ts) != 0 {
+		t.Fatalf("退出全部域后 all_domains 本地目标应清空，实际: %+v", ts)
+	}
+	if ts, _ := pub.DB().ListShareTargets(ctx, resLink.ShareID); len(ts) != 1 {
+		t.Fatalf("退出域不应影响 link_only 分享，实际: %+v", ts)
+	}
+
+	// 4. 移除旧服务端 S1（默认保留本地分享记录，变为未发布状态）
+	if err := pub.RemoveServer(ctx, s1ID); err != nil {
+		t.Fatalf("移除旧服务端失败: %v", err)
+	}
+	if ts, _ := pub.DB().ListShareTargets(ctx, resLink.ShareID); len(ts) != 0 {
+		t.Fatalf("移除服务端后 link_only 目标应级联清空，实际: %+v", ts)
+	}
+	if sh, _ := pub.DB().GetLocalShare(ctx, resLink.ShareID); sh == nil {
+		t.Fatalf("默认移除服务端应保留本地分享记录")
+	}
+
+	// 未发布分享不可静默续期成功
+	if _, _, err := pub.RenewShare(ctx, resLink.ShareID, "7d", true); err == nil {
+		t.Fatalf("URL 数为 0 的未发布分享调用 RenewShare 应返回明确错误")
+	}
+
+	// 5. 连接全新服务端 S2 并加入新域：旧孤儿分享不得静默自动发布（保护隐私边界）
+	s2ID := connectClient(t, pub, s2URL, "新服务端")
+	if _, err := pub.JoinDomain(ctx, s2ID, "new-room", "new-pwd"); err != nil {
+		t.Fatalf("加入新域失败: %v", err)
+	}
+	for _, sid := range []string{resLink.ShareID, resAll.ShareID, resSel.ShareID} {
+		if ts, _ := pub.DB().ListShareTargets(ctx, sid); len(ts) != 0 {
+			t.Fatalf("加入新服务端/新域后不应静默自动重发旧分享 %s，实际 targets=%+v", sid, ts)
+		}
+	}
+
+	// 6. 单条重新发布 link_only 分享到 S2，并验证接收端可完整预览
+	repubLink, err := pub.RepublishShare(ctx, core.RepublishShareOptions{
+		ShareID:        resLink.ShareID,
+		VisibilityMode: protocol.VisibilityLinkOnly,
+		ServerIDs:      []string{s2ID},
+	})
+	if err != nil || len(repubLink.URLs) != 1 {
+		t.Fatalf("单条重新发布失败: %+v err=%v", repubLink, err)
+	}
+	insp, _, err := recv.InspectLink(ctx, repubLink.URLs[0].ShareURL, "", "", "")
+	if err != nil || insp.DecryptedName != "app-release.apk" {
+		t.Fatalf("接收端校验重发后的链接失败: %+v err=%v", insp, err)
+	}
+
+	// 7. 批量重新发布其余两条未发布分享到新服务端新域（含 E2EE 密钥复用与指定域切换）
+	batchRes, err := pub.BatchRepublishShares(ctx, core.BatchRepublishOptions{
+		ShareIDs:       []string{resAll.ShareID, resSel.ShareID},
+		VisibilityMode: protocol.VisibilitySelectedDomains,
+		Domains:        []string{s2ID + "::new-room"},
+	})
+	if err != nil || batchRes.Succeeded != 2 || batchRes.Failed != 0 {
+		t.Fatalf("批量重新发布失败: %+v err=%v", batchRes, err)
+	}
+	if ts, _ := pub.DB().ListShareTargets(ctx, resAll.ShareID); len(ts) != 1 || ts[0].ServerID != s2ID || ts[0].DomainName != "new-room" {
+		t.Fatalf("E2EE 分享重发后目标异常: %+v", ts)
+	}
+	// 验证 E2EE 文本重发后仍可使用新链接解密读取
+	inspE2EE, _, err := recv.InspectLink(ctx, batchRes.Results[0].URLs[0].ShareURL, "", "", "")
+	if err != nil || inspE2EE.CachedTextPreview != "跨服务端迁移测试文本" {
+		t.Fatalf("E2EE 文本重发后解密预览失败: %+v err=%v", inspE2EE, err)
+	}
+
+	// 8. 验证移除服务端时勾选 DeleteOrphanShares=true 会同步清理本地记录并撤回远端链接
+	urlBeforeRemove := repubLink.URLs[0].ShareURL
+	if err := pub.RemoveServerWithOptions(ctx, s2ID, core.RemoveServerOptions{DeleteOrphanShares: true}); err != nil {
+		t.Fatalf("带清理移除 S2 失败: %v", err)
+	}
+	for _, sid := range []string{resLink.ShareID, resAll.ShareID, resSel.ShareID} {
+		if sh, _ := pub.DB().GetLocalShare(ctx, sid); sh != nil {
+			t.Fatalf("DeleteOrphanShares=true 后应清理本地分享 %s", sid)
+		}
+	}
+	if _, _, err := recv.InspectLink(ctx, urlBeforeRemove, "", "", ""); err == nil {
+		t.Fatalf("DeleteOrphanShares=true 移除在线服务端后远端链接应已撤回")
 	}
 }

@@ -145,7 +145,7 @@ sqlite3 /data/mshare-server.db ".backup '/backup/mshare-server-$(date +%F).db'"
 仓库内置与 Go 服务端 100% 协议兼容的 Cloudflare Workers 服务端实现（目录 [`workers-server/`](../workers-server/README.md)），适合**无需自建 VPS、以 P2P 直连 + 文本暂存为主**的轻量部署场景：
 
 - **技术架构**：Workers Static Assets（直接同源复用 `web/static/`）+ SQLite-backed Durable Objects（`MultiShareHub` + WebSocket Hibernation API）+ 原生 Web Crypto（`Ed25519` 握手验签 + `PBKDF2-SHA256` 服务端内部口令哈希）。
-- **默认安全策略**：默认关闭中转（`MSHARE_RELAY_ENABLED="false"`）与管理后台（`MSHARE_ADMIN_ENABLED="false"`），内置 UDP STUN 关闭并默认下发 `stun:stun.cloudflare.com:3478`（可通过 `MSHARE_ICE_SERVERS_JSON` 追加自定义 TURN，例如 Cloudflare Realtime TURN 或自建 Coturn）。
+- **默认安全策略**：默认关闭中转（`MSHARE_RELAY_ENABLED="false"`）与管理后台（`MSHARE_ADMIN_ENABLED="false"`），内置 UDP STUN 关闭并默认下发内置 5 组公开 STUN（`stun.cloudflare.com:3478`、`stun.chat.bilibili.com:3478`、`stun.l.google.com:19302`、`stun1.l.google.com:19302`、`global.stun.twilio.com:3478`，可通过 `MSHARE_ICE_SERVERS_JSON` 覆盖或追加自定义 TURN，例如 Cloudflare Realtime TURN 或自建 Coturn）。
 
 ### 7.1 快速部署步骤
 

@@ -34,6 +34,6 @@ export interface Env {
   MSHARE_ADMIN_PASSWORD_HASH?: string;
   MSHARE_ADMIN_SESSION_TTL?: string;
 
-  // JSON 格式 ICEServer[]，默认使用 stun:stun.cloudflare.com:3478
+  // JSON 格式 ICEServer[]，默认使用内置 5 组公开 STUN（对齐 Go 服务端 DefaultPublicICEServers）
   MSHARE_ICE_SERVERS_JSON?: string;
 }

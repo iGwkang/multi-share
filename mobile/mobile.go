@@ -11,9 +11,10 @@ import (
 )
 
 type mobileConfig struct {
-	Nickname   string `json:"nickname"`
-	Platform   string `json:"platform"`
-	DisableLAN bool   `json:"disable_lan"`
+	Nickname             string `json:"nickname"`
+	Platform             string `json:"platform"`
+	DisableLAN           bool   `json:"disable_lan"`
+	DisableDefaultServer bool   `json:"disable_default_server"`
 }
 
 var (
@@ -40,10 +41,11 @@ func Start(dataDir string, configJSON string) (string, error) {
 		_ = json.Unmarshal([]byte(configJSON), &mc)
 	}
 	eng, err := core.New(core.Options{
-		DataDir:    dataDir,
-		Nickname:   mc.Nickname,
-		Platform:   mc.Platform,
-		DisableLAN: mc.DisableLAN,
+		DataDir:              dataDir,
+		Nickname:             mc.Nickname,
+		Platform:             mc.Platform,
+		DisableLAN:           mc.DisableLAN,
+		DisableDefaultServer: mc.DisableDefaultServer,
 	})
 	if err != nil {
 		return "", err

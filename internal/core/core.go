@@ -36,14 +36,31 @@ import (
 
 const Version = "1.0.0-rc1"
 
+// 默认内置服务端（首次初始化节点身份时自动写入一次；支持编译期 -ldflags -X 覆盖，
+// 或通过 Options.DisableDefaultServer / 环境变量 MSHARE_DISABLE_DEFAULT_SERVER=1 禁用）。
+var (
+	DefaultServerURL  = "https://mshare.gwkang.dpdns.org:8443"
+	DefaultServerName = "默认服务"
+)
+
+func isDefaultServerDisabledByEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MSHARE_DISABLE_DEFAULT_SERVER"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // Options 控制 Engine 的初始化选项。
 type Options struct {
-	DataDir      string
-	Nickname     string
-	Platform     string
-	DisableLAN   bool
-	DisableP2P   bool          // 供集成测试模拟 P2P 失败以验证中转与报错分支
-	LANDiscovery lan.Discovery // 可选：自定义 mDNS 发现器（为空时默认使用 ZeroconfDiscovery）
+	DataDir              string
+	Nickname             string
+	Platform             string
+	DisableLAN           bool
+	DisableP2P           bool          // 供集成测试模拟 P2P 失败以验证中转与报错分支
+	DisableDefaultServer bool          // 跳过首次初始化时写入默认内置服务端（供隔离测试使用）
+	LANDiscovery         lan.Discovery // 可选：自定义 mDNS 发现器（为空时默认使用 ZeroconfDiscovery）
 }
 
 // LANPeerView 描述扫描到的局域网对端设备。
@@ -57,15 +74,56 @@ type LANPeerView struct {
 
 // UpdateShareOptions 为编辑既有分享的参数。
 type UpdateShareOptions struct {
-	ShareID              string   `json:"share_id"`
-	Title                string   `json:"title"`
-	VisibilityMode       string   `json:"visibility_mode"`
-	Domains              []string `json:"domains,omitempty"`
-	Passcode             *string  `json:"passcode,omitempty"`
-	RequireDomainAuth    bool     `json:"require_domain_auth"`
-	AuthDomainName       string   `json:"auth_domain_name,omitempty"`
-	MaxDownloads         *int     `json:"max_downloads,omitempty"`
-	PublicProfileVisible bool     `json:"public_profile_visible"`
+	ShareID              string    `json:"share_id"`
+	Title                string    `json:"title"`
+	VisibilityMode       string    `json:"visibility_mode"`
+	Domains              []string  `json:"domains,omitempty"`
+	ServerIDs            *[]string `json:"server_ids,omitempty"` // 非 nil 时按该列表同步目标服务端集合
+	Passcode             *string   `json:"passcode,omitempty"`
+	RequireDomainAuth    bool      `json:"require_domain_auth"`
+	AuthDomainName       string    `json:"auth_domain_name,omitempty"`
+	MaxDownloads         *int      `json:"max_downloads,omitempty"`
+	PublicProfileVisible bool      `json:"public_profile_visible"`
+}
+
+// RemoveServerOptions 控制移除服务端时对仅关联该服务端的本地分享的处理策略。
+type RemoveServerOptions struct {
+	DeleteOrphanShares bool `json:"delete_orphan_shares"`
+}
+
+// RepublishShareOptions 为将既有本地分享重新发布到指定服务端与可见范围的参数。
+type RepublishShareOptions struct {
+	ShareID        string   `json:"share_id"`
+	VisibilityMode string   `json:"visibility_mode,omitempty"`
+	Domains        []string `json:"domains,omitempty"`
+	ServerIDs      []string `json:"server_ids,omitempty"`
+	TTLPreset      string   `json:"ttl_preset,omitempty"`
+}
+
+// BatchRepublishOptions 为批量重新发布多条本地分享的参数。
+type BatchRepublishOptions struct {
+	ShareIDs       []string `json:"share_ids"`
+	VisibilityMode string   `json:"visibility_mode,omitempty"`
+	Domains        []string `json:"domains,omitempty"`
+	ServerIDs      []string `json:"server_ids,omitempty"`
+	TTLPreset      string   `json:"ttl_preset,omitempty"`
+}
+
+// BatchRepublishItemResult 记录批量重新发布中单条分享的结果。
+type BatchRepublishItemResult struct {
+	ShareID  string              `json:"share_id"`
+	Title    string              `json:"title"`
+	OK       bool                `json:"ok"`
+	URLs     []protocol.ShareURL `json:"urls,omitempty"`
+	Warnings []string            `json:"warnings,omitempty"`
+	Error    string              `json:"error,omitempty"`
+}
+
+// BatchRepublishResult 汇总批量重新发布的整体统计与逐项结果。
+type BatchRepublishResult struct {
+	Succeeded int                        `json:"succeeded"`
+	Failed    int                        `json:"failed"`
+	Results   []BatchRepublishItemResult `json:"results"`
 }
 
 // Event 为向 GUI SSE 或 CLI 推送的内部实时事件。
@@ -216,6 +274,26 @@ func New(opts Options) (*Engine, error) {
 		}); err != nil {
 			_ = db.Close()
 			return nil, err
+		}
+		if !opts.DisableDefaultServer && !isDefaultServerDisabledByEnv() {
+			if rawDef := strings.TrimSpace(DefaultServerURL); rawDef != "" {
+				if origin, normErr := crypto.CanonicalServerOrigin(rawDef); normErr == nil {
+					srvName := strings.TrimSpace(DefaultServerName)
+					if srvName == "" {
+						if u, uErr := url.Parse(origin); uErr == nil {
+							srvName = u.Host
+						}
+					}
+					_ = db.SaveServer(ctx, &clientdb.ServerRecord{
+						ServerID:         newID(),
+						Name:             srvName,
+						BaseURL:          origin,
+						Enabled:          true,
+						CapabilitiesJSON: "{}",
+						CreatedAt:        time.Now().UnixMilli(),
+					})
+				}
+			}
 		}
 	} else {
 		pb, _ := base64.RawURLEncoding.DecodeString(idRec.PublicKey)
@@ -431,17 +509,65 @@ func (e *Engine) AddServer(ctx context.Context, rawURL, name, token string) (*cl
 	return rec, nil
 }
 
-// RemoveServer 断开并删除服务端。
+// RemoveServer 断开并删除服务端（默认保留本地分享记录以便迁移到新服务端）。
 func (e *Engine) RemoveServer(ctx context.Context, idOrName string) error {
+	return e.RemoveServerWithOptions(ctx, idOrName, RemoveServerOptions{})
+}
+
+// RemoveServerWithOptions 断开并删除服务端，可选同步清理仅关联该服务端的本地分享记录。
+func (e *Engine) RemoveServerWithOptions(ctx context.Context, idOrName string, opts RemoveServerOptions) error {
+	var matched []*ServerConn
+	matchedIDs := make(map[string]bool)
 	e.mu.Lock()
 	for id, sc := range e.servers {
 		if id == idOrName || sc.name == idOrName {
-			sc.Stop()
+			matched = append(matched, sc)
+			matchedIDs[id] = true
 			delete(e.servers, id)
 		}
 	}
 	e.mu.Unlock()
-	return e.db.DeleteServer(ctx, idOrName)
+
+	if opts.DeleteOrphanShares {
+		// 补充查询数据库，兼容离线或尚未载入内存的服务端记录
+		if servers, err := e.db.ListServers(ctx); err == nil {
+			for _, s := range servers {
+				if s.ServerID == idOrName || s.Name == idOrName {
+					matchedIDs[s.ServerID] = true
+				}
+			}
+		}
+		scByID := make(map[string]*ServerConn, len(matched))
+		for _, sc := range matched {
+			scByID[sc.serverID] = sc
+		}
+		for sid := range matchedIDs {
+			orphanIDs, err := e.db.ListShareIDsOnlyOnServer(ctx, sid)
+			if err != nil {
+				continue
+			}
+			sc := scByID[sid]
+			if sc != nil && sc.IsConnected() {
+				for _, shareID := range orphanIDs {
+					delCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					_, _ = sc.Call(delCtx, protocol.MsgShareDelete, protocol.ShareDeleteReq{ShareID: shareID})
+					cancel()
+				}
+			}
+			for _, shareID := range orphanIDs {
+				_ = e.db.DeleteLocalShare(ctx, shareID)
+			}
+		}
+	}
+
+	for _, sc := range matched {
+		sc.Stop()
+	}
+	if err := e.db.DeleteServer(ctx, idOrName); err != nil {
+		return err
+	}
+	e.emit("server.removed", map[string]any{"server": idOrName, "delete_orphan_shares": opts.DeleteOrphanShares})
+	return nil
 }
 
 // ResolveServer 根据 ID 或别名查找在线连接；为空时返回唯一/首个已连服务端。
@@ -620,7 +746,7 @@ func (e *Engine) JoinDomain(ctx context.Context, serverRef, rawDomain, password 
 	return resp, nil
 }
 
-// LeaveDomain 退出域并更新 all_domains 分享绑定集合。
+// LeaveDomain 退出域并更新该服务端上相关分享的绑定集合与本地目标记录。
 func (e *Engine) LeaveDomain(ctx context.Context, serverRef, domainName string) error {
 	sc, err := e.ResolveServer(serverRef)
 	if err != nil {
@@ -636,6 +762,8 @@ func (e *Engine) LeaveDomain(ctx context.Context, serverRef, domainName string) 
 		return err
 	}
 	e.syncAllDomainsSharesOnServer(ctx, sc)
+	e.cleanupLeftDomainSelectedShares(ctx, sc, domainName)
+	e.emit("domain.left", map[string]any{"server_id": sc.serverID, "domain_name": domainName})
 	return nil
 }
 
@@ -689,25 +817,165 @@ func (e *Engine) ListDomainViews() []DomainView {
 	return out
 }
 
-// syncAllDomainsSharesOnServer 在加域/退域后自动更新 all_domains 活跃分享。
+// syncAllDomainsSharesOnServer 在加域/退域后自动更新该服务端上已绑定的 all_domains 活跃分享。
+// 为防止把已删除/私有服务端上的本地孤儿分享静默泄露到全新服务端，仅同步已绑定当前 server_id 的分享。
 func (e *Engine) syncAllDomainsSharesOnServer(ctx context.Context, sc *ServerConn) {
-	if !sc.IsConnected() {
-		return
-	}
 	shares, err := e.db.ListLocalShares(ctx, "active")
 	if err != nil {
 		return
 	}
-	for _, sh := range shares {
+	for i := range shares {
+		sh := shares[i]
 		if sh.VisibilityMode != protocol.VisibilityAllDomains {
 			continue
 		}
+		targets, _ := e.db.ListShareTargets(ctx, sh.ShareID)
+		boundOnServer := false
+		for _, t := range targets {
+			if t.ServerID == sc.serverID {
+				boundOnServer = true
+				break
+			}
+		}
+		if !boundOnServer {
+			continue
+		}
+
 		domains, wrappedKeys, warnings := e.collectServerDomains(sc, sh.ShareID, sh.E2EEEnabled, sh.E2EEKeyEnc)
 		for _, w := range warnings {
 			e.emit("share.warning", map[string]any{"share_id": sh.ShareID, "message": w})
 		}
 		if len(domains) == 0 {
+			// 该服务端上已无可用域：撤回远端条目并清理本地目标，避免残留假 URL
+			if sc.IsConnected() {
+				_, _ = sc.Call(ctx, protocol.MsgShareDelete, protocol.ShareDeleteReq{ShareID: sh.ShareID})
+			}
+			_ = e.db.DeleteShareTargetsByServer(ctx, sh.ShareID, sc.serverID)
 			continue
+		}
+		if !sc.IsConnected() {
+			continue
+		}
+
+		var passcodePtr *string
+		if len(sh.PasscodeEnc) > 0 {
+			if p, err := e.keyBox.Open(sh.PasscodeEnc); err == nil {
+				ps := string(p)
+				passcodePtr = &ps
+			}
+		}
+		reqTitle := sh.Title
+		var contentKey []byte
+		if sh.E2EEEnabled {
+			reqTitle = ""
+			if len(sh.E2EEKeyEnc) > 0 {
+				contentKey, _ = e.keyBox.Open(sh.E2EEKeyEnc)
+			}
+		}
+		nowMs := time.Now().UnixMilli()
+		env, err := sc.Call(ctx, protocol.MsgShareUpdate, protocol.ShareUpdateReq{
+			ShareID:              sh.ShareID,
+			Title:                reqTitle,
+			VisibilityMode:       sh.VisibilityMode,
+			Domains:              domains,
+			DomainWrappedKeys:    wrappedKeys,
+			PublicProfileVisible: sh.PublicProfileVisible,
+			Passcode:             passcodePtr,
+			RequireDomainAuth:    sh.RequireDomainAuth,
+			AuthDomainName:       sh.AuthDomainName,
+			MaxDownloads:         sh.MaxDownloads,
+			UpdatedAt:            nowMs,
+		})
+		if err != nil {
+			var pe *protocol.ProtocolError
+			if errors.As(err, &pe) && pe.Code == protocol.ErrShareNotFound {
+				_, _, _ = e.publishRecordToServer(ctx, sc, &sh, domains)
+			}
+			continue
+		}
+		var resp protocol.SharePublishResp
+		if json.Unmarshal(env.Payload, &resp) == nil && resp.ShareBaseURL != "" {
+			fullURL := resp.ShareBaseURL
+			if sh.E2EEEnabled && len(contentKey) == 32 {
+				fullURL = fullURL + "#k=" + base64.RawURLEncoding.EncodeToString(contentKey)
+			}
+			_ = e.db.DeleteShareTargetsByServer(ctx, sh.ShareID, sc.serverID)
+			for _, dn := range domains {
+				_ = e.db.SaveShareTarget(ctx, &clientdb.ShareTargetRecord{
+					ShareID: sh.ShareID, ServerID: sc.serverID, DomainName: dn,
+					ShareToken: resp.ShareToken, ShareBaseURL: resp.ShareBaseURL, ShareURL: fullURL,
+					SyncState: "synced", UpdatedAt: nowMs,
+				})
+			}
+		}
+	}
+}
+
+// cleanupLeftDomainSelectedShares 退出指定域后，同步清理 selected_domains 分享在该域的失效目标。
+func (e *Engine) cleanupLeftDomainSelectedShares(ctx context.Context, sc *ServerConn, leftDomain string) {
+	shares, err := e.db.ListLocalShares(ctx, "active")
+	if err != nil {
+		return
+	}
+	for i := range shares {
+		sh := shares[i]
+		if sh.VisibilityMode != protocol.VisibilitySelectedDomains {
+			continue
+		}
+		targets, _ := e.db.ListShareTargets(ctx, sh.ShareID)
+		hadLeftDomain := false
+		var remaining []string
+		for _, t := range targets {
+			if t.ServerID != sc.serverID {
+				continue
+			}
+			if t.DomainName == leftDomain {
+				hadLeftDomain = true
+			} else if t.DomainName != "" {
+				remaining = append(remaining, t.DomainName)
+			}
+		}
+		if !hadLeftDomain {
+			continue
+		}
+		_ = e.db.DeleteShareTarget(ctx, sh.ShareID, sc.serverID, leftDomain)
+		if !sc.IsConnected() {
+			continue
+		}
+		if len(remaining) == 0 {
+			_, _ = sc.Call(ctx, protocol.MsgShareDelete, protocol.ShareDeleteReq{ShareID: sh.ShareID})
+			continue
+		}
+		var contentKey []byte
+		if sh.E2EEEnabled && len(sh.E2EEKeyEnc) > 0 {
+			contentKey, _ = e.keyBox.Open(sh.E2EEKeyEnc)
+		}
+		wrapped := make(map[string]string)
+		hasPwdDomain := false
+		sc.mu.RLock()
+		for _, dn := range remaining {
+			dr := sc.joinedDomains[dn]
+			if dr == nil {
+				continue
+			}
+			if dr.hasPassword {
+				hasPwdDomain = true
+			}
+			if sh.E2EEEnabled && len(contentKey) == 32 && len(dr.e2eeKey) == 32 {
+				if wk, err := crypto.WrapDomainKey(dr.e2eeKey, contentKey, sh.ShareID, dn); err == nil {
+					wrapped[dn] = wk
+				}
+			}
+		}
+		sc.mu.RUnlock()
+		reqDomainAuth := sh.RequireDomainAuth && hasPwdDomain
+		authDomainName := sh.AuthDomainName
+		if !reqDomainAuth || authDomainName == leftDomain {
+			authDomainName = ""
+		}
+		reqTitle := sh.Title
+		if sh.E2EEEnabled {
+			reqTitle = ""
 		}
 		var passcodePtr *string
 		if len(sh.PasscodeEnc) > 0 {
@@ -718,14 +986,14 @@ func (e *Engine) syncAllDomainsSharesOnServer(ctx context.Context, sc *ServerCon
 		}
 		_, _ = sc.Call(ctx, protocol.MsgShareUpdate, protocol.ShareUpdateReq{
 			ShareID:              sh.ShareID,
-			Title:                sh.Title,
+			Title:                reqTitle,
 			VisibilityMode:       sh.VisibilityMode,
-			Domains:              domains,
-			DomainWrappedKeys:    wrappedKeys,
+			Domains:              remaining,
+			DomainWrappedKeys:    wrapped,
 			PublicProfileVisible: sh.PublicProfileVisible,
 			Passcode:             passcodePtr,
-			RequireDomainAuth:    sh.RequireDomainAuth,
-			AuthDomainName:       sh.AuthDomainName,
+			RequireDomainAuth:    reqDomainAuth,
+			AuthDomainName:       authDomainName,
 			MaxDownloads:         sh.MaxDownloads,
 			UpdatedAt:            time.Now().UnixMilli(),
 		})
@@ -1060,14 +1328,19 @@ func (e *Engine) publishRecordToServer(ctx context.Context, sc *ServerConn, rec 
 	var encManifest string
 	wrapped := make(map[string]string)
 	var domains []string
-	if rec.VisibilityMode == protocol.VisibilitySelectedDomains && len(explicitDomains) > 0 {
-		domains = explicitDomains
-	} else if rec.VisibilityMode != protocol.VisibilityLinkOnly {
-		sc.mu.RLock()
-		for dn := range sc.joinedDomains {
-			domains = append(domains, dn)
+	if rec.VisibilityMode != protocol.VisibilityLinkOnly {
+		if len(explicitDomains) > 0 {
+			domains = explicitDomains
+		} else {
+			sc.mu.RLock()
+			for dn, dr := range sc.joinedDomains {
+				if rec.E2EEEnabled && !dr.hasPassword {
+					continue
+				}
+				domains = append(domains, dn)
+			}
+			sc.mu.RUnlock()
 		}
-		sc.mu.RUnlock()
 	}
 
 	if rec.E2EEEnabled {
@@ -1163,6 +1436,7 @@ func (e *Engine) publishRecordToServer(ctx context.Context, sc *ServerConn, rec 
 		fullURL = fullURL + "#k=" + base64.RawURLEncoding.EncodeToString(contentKey)
 	}
 	nowMs := time.Now().UnixMilli()
+	_ = e.db.DeleteShareTargetsByServer(ctx, rec.ShareID, sc.serverID)
 	if rec.VisibilityMode == protocol.VisibilityLinkOnly || len(domains) == 0 {
 		_ = e.db.SaveShareTarget(ctx, &clientdb.ShareTargetRecord{
 			ShareID: rec.ShareID, ServerID: sc.serverID, DomainName: "",
@@ -1187,11 +1461,291 @@ func (e *Engine) publishRecordToServer(ctx context.Context, sc *ServerConn, rec 
 	}, resp.TextCached, nil
 }
 
+// resolveServersByDomains 根据 "serverID::domain" 或纯域名推断关联的服务端列表。
+func (e *Engine) resolveServersByDomains(domains []string) []*ServerConn {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	seen := make(map[string]bool)
+	var out []*ServerConn
+	for _, raw := range domains {
+		if strings.Contains(raw, "::") {
+			parts := strings.SplitN(raw, "::", 2)
+			for id, sc := range e.servers {
+				if (id == parts[0] || sc.name == parts[0]) && !seen[id] {
+					seen[id] = true
+					out = append(out, sc)
+				}
+			}
+			continue
+		}
+		for id, sc := range e.servers {
+			if seen[id] {
+				continue
+			}
+			sc.mu.RLock()
+			_, ok := sc.joinedDomains[raw]
+			sc.mu.RUnlock()
+			if ok {
+				seen[id] = true
+				out = append(out, sc)
+			}
+		}
+	}
+	return out
+}
+
+// RepublishShare 复用既有本地分享元数据与密钥，重新发布到指定服务端/域并生成新链接。
+func (e *Engine) RepublishShare(ctx context.Context, opts RepublishShareOptions) (*PublishResult, error) {
+	rec, err := e.db.GetLocalShare(ctx, opts.ShareID)
+	if err != nil || rec == nil {
+		return nil, protocol.NewError(protocol.ErrShareNotFound)
+	}
+	if rec.Kind != protocol.KindText {
+		if status := checkSourceFilesStatus(rec.SourcePathsJSON); status != "active" {
+			rec.Status = status
+			rec.UpdatedAt = time.Now().UnixMilli()
+			_ = e.db.SaveLocalShare(ctx, rec)
+			e.emit("share.source_changed", map[string]any{"share_id": rec.ShareID, "status": status})
+			return nil, protocol.NewError(protocol.ErrSourceFileMissing, "源文件缺失或已变更，请先重选源文件后再重新发布")
+		}
+	}
+
+	vis := opts.VisibilityMode
+	if vis == "" {
+		vis = rec.VisibilityMode
+	}
+	if !protocol.ValidateVisibility(vis) {
+		return nil, protocol.NewError(protocol.ErrBadRequest, "无效的可见范围")
+	}
+
+	now := time.Now()
+	nowMs := now.UnixMilli()
+	nextRec := *rec
+	nextRec.VisibilityMode = vis
+	nextRec.UpdatedAt = nowMs
+	if opts.TTLPreset != "" {
+		nextRec.TTLPreset = opts.TTLPreset
+		nextRec.ExpiresAt = protocol.ComputeExpiresAt(opts.TTLPreset, now)
+	} else if nextRec.Status == "expired" || (nextRec.ExpiresAt != nil && *nextRec.ExpiresAt <= nowMs) {
+		preset := nextRec.TTLPreset
+		if preset == "" || preset == "custom" {
+			preset = "7d"
+		}
+		nextRec.TTLPreset = preset
+		nextRec.ExpiresAt = protocol.ComputeExpiresAt(preset, now)
+	}
+	nextRec.Status = "active"
+
+	var targetServers []*ServerConn
+	switch {
+	case len(opts.ServerIDs) > 0:
+		targetServers = e.selectTargetServers(opts.ServerIDs)
+		if len(targetServers) == 0 {
+			return nil, protocol.NewError(protocol.ErrBadRequest, "未找到指定的目标服务端")
+		}
+	case vis == protocol.VisibilitySelectedDomains && len(opts.Domains) > 0:
+		targetServers = e.resolveServersByDomains(opts.Domains)
+		if len(targetServers) == 0 {
+			return nil, protocol.NewError(protocol.ErrDomainNotJoined, "未找到已加入所选域的服务端")
+		}
+	default:
+		allServers := e.selectTargetServers(nil)
+		if len(allServers) == 0 {
+			return nil, protocol.NewError(protocol.ErrBadRequest, "没有可用的已配置服务端")
+		}
+		for _, sc := range allServers {
+			if sc.IsConnected() {
+				targetServers = append(targetServers, sc)
+			}
+		}
+		if len(targetServers) == 0 {
+			return nil, protocol.NewError(protocol.ErrPublisherOffline, "当前没有已连接的在线服务端")
+		}
+	}
+
+	var warnings []string
+	if vis == protocol.VisibilityLinkOnly {
+		nextRec.PublicProfileVisible = false
+		nextRec.RequireDomainAuth = false
+		nextRec.AuthDomainName = ""
+	}
+
+	type publishTask struct {
+		sc      *ServerConn
+		domains []string
+	}
+	var tasks []publishTask
+	skippedPasswordlessForE2EE := false
+	hasAnyJoinedDomain := false
+
+	for _, sc := range targetServers {
+		if !sc.IsConnected() {
+			warnings = append(warnings, fmt.Sprintf("服务端「%s」当前离线，已跳过", sc.name))
+			continue
+		}
+		if vis == protocol.VisibilityLinkOnly {
+			tasks = append(tasks, publishTask{sc: sc})
+			continue
+		}
+
+		picked := e.pickDomainsForServer(sc, PublishOptions{VisibilityMode: vis, Domains: opts.Domains})
+		if len(picked) == 0 {
+			if vis == protocol.VisibilityAllDomains {
+				warnings = append(warnings, fmt.Sprintf("服务端「%s」尚未加入任何域，已跳过", sc.name))
+			}
+			continue
+		}
+		hasAnyJoinedDomain = true
+
+		var eligible []string
+		hasPwdDomain := false
+		authDomMatched := false
+		for _, dn := range picked {
+			sc.mu.RLock()
+			dr := sc.joinedDomains[dn]
+			sc.mu.RUnlock()
+			if dr == nil {
+				if vis == protocol.VisibilitySelectedDomains {
+					return nil, protocol.NewError(protocol.ErrDomainNotJoined, "尚未加入域: "+dn)
+				}
+				continue
+			}
+			if nextRec.E2EEEnabled && !dr.hasPassword {
+				if vis == protocol.VisibilitySelectedDomains {
+					return nil, protocol.NewError(protocol.ErrE2EERequiresDomainPwd)
+				}
+				skippedPasswordlessForE2EE = true
+				warnings = append(warnings, fmt.Sprintf("域「%s/%s」未设置密码，已自动跳过 E2EE 发布", sc.name, dn))
+				continue
+			}
+			eligible = append(eligible, dn)
+			if dr.hasPassword {
+				hasPwdDomain = true
+			}
+			if dn == nextRec.AuthDomainName {
+				authDomMatched = true
+			}
+		}
+		if len(eligible) == 0 {
+			continue
+		}
+		if nextRec.PublicProfileVisible && (nextRec.E2EEEnabled || nextRec.RequireDomainAuth || hasPwdDomain) {
+			nextRec.PublicProfileVisible = false
+			warnings = append(warnings, "目标域包含密码域，已自动关闭个人主页公开显示")
+		}
+		if nextRec.RequireDomainAuth {
+			if !hasPwdDomain {
+				nextRec.RequireDomainAuth = false
+				nextRec.AuthDomainName = ""
+				warnings = append(warnings, "目标域均未设置密码，已自动关闭域密码校验")
+			} else if nextRec.AuthDomainName != "" && !authDomMatched {
+				nextRec.AuthDomainName = ""
+			}
+		}
+		tasks = append(tasks, publishTask{sc: sc, domains: eligible})
+	}
+
+	if len(tasks) == 0 {
+		if skippedPasswordlessForE2EE {
+			return nil, protocol.NewError(protocol.ErrE2EERequiresDomainPwd, "E2EE 加密分享无法发布到无密码域，请加入带密码的域或选择「仅链接可见」")
+		}
+		if vis == protocol.VisibilitySelectedDomains {
+			return nil, protocol.NewError(protocol.ErrDomainNotJoined, "请至少选择一个在线服务端上已加入的目标域")
+		}
+		if vis == protocol.VisibilityAllDomains && !hasAnyJoinedDomain {
+			return nil, protocol.NewError(protocol.ErrDomainNotJoined, "目标服务端尚未加入任何域，请先加入域或选择「仅链接可见」")
+		}
+		if len(warnings) > 0 {
+			return nil, protocol.NewError(protocol.ErrBadRequest, strings.Join(warnings, "；"))
+		}
+		return nil, protocol.NewError(protocol.ErrPublisherOffline, "没有可用的在线服务端")
+	}
+
+	res := &PublishResult{
+		ShareID:   nextRec.ShareID,
+		Title:     nextRec.Title,
+		Kind:      nextRec.Kind,
+		TotalSize: nextRec.TotalSize,
+		Warnings:  warnings,
+	}
+	var lastErr error
+	for _, task := range tasks {
+		su, cached, pubErr := e.publishRecordToServer(ctx, task.sc, &nextRec, task.domains)
+		if pubErr != nil {
+			lastErr = pubErr
+			res.Warnings = append(res.Warnings, fmt.Sprintf("服务端「%s」重新发布失败: %v", task.sc.name, pubErr))
+			continue
+		}
+		if cached {
+			res.TextCached = true
+		}
+		res.URLs = append(res.URLs, *su)
+	}
+	if len(res.URLs) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, protocol.NewError(protocol.ErrBadRequest, "重新发布未能生成任何有效链接")
+	}
+
+	if err := e.db.SaveLocalShare(ctx, &nextRec); err != nil {
+		return nil, err
+	}
+	e.emit("share.republished", map[string]any{"share_id": nextRec.ShareID, "url_count": len(res.URLs)})
+	return res, nil
+}
+
+// BatchRepublishShares 批量重新发布多条本地分享并返回逐项成功/失败汇总。
+func (e *Engine) BatchRepublishShares(ctx context.Context, opts BatchRepublishOptions) (*BatchRepublishResult, error) {
+	if len(opts.ShareIDs) == 0 {
+		return nil, protocol.NewError(protocol.ErrBadRequest, "请至少选择一条要重新发布的分享")
+	}
+	out := &BatchRepublishResult{
+		Results: make([]BatchRepublishItemResult, 0, len(opts.ShareIDs)),
+	}
+	for _, id := range opts.ShareIDs {
+		title := id
+		if rec, err := e.db.GetLocalShare(ctx, id); err == nil && rec != nil && rec.Title != "" {
+			title = rec.Title
+		}
+		res, err := e.RepublishShare(ctx, RepublishShareOptions{
+			ShareID:        id,
+			VisibilityMode: opts.VisibilityMode,
+			Domains:        opts.Domains,
+			ServerIDs:      opts.ServerIDs,
+			TTLPreset:      opts.TTLPreset,
+		})
+		if err != nil {
+			out.Failed++
+			out.Results = append(out.Results, BatchRepublishItemResult{
+				ShareID: id,
+				Title:   title,
+				OK:      false,
+				Error:   err.Error(),
+			})
+			continue
+		}
+		out.Succeeded++
+		out.Results = append(out.Results, BatchRepublishItemResult{
+			ShareID:  id,
+			Title:    res.Title,
+			OK:       true,
+			URLs:     res.URLs,
+			Warnings: res.Warnings,
+		})
+	}
+	return out, nil
+}
+
 // RenewShare 原地续期墓碑（保留原 share_token）；若服务端墓碑已清理则自动回退完整发布。
 func (e *Engine) RenewShare(ctx context.Context, shareID, ttlPreset string, resetDownloads bool) ([]protocol.ShareURL, bool, error) {
 	rec, err := e.db.GetLocalShare(ctx, shareID)
 	if err != nil || rec == nil {
 		return nil, false, protocol.NewError(protocol.ErrShareNotFound)
+	}
+	targets, _ := e.db.ListShareTargets(ctx, shareID)
+	if len(targets) == 0 {
+		return nil, false, protocol.NewError(protocol.ErrBadRequest, "该分享暂无已发布的服务端链接，请使用「重新发布」选择服务端生成新链接")
 	}
 	now := time.Now()
 	rec.TTLPreset = ttlPreset
@@ -1202,7 +1756,6 @@ func (e *Engine) RenewShare(ctx context.Context, shareID, ttlPreset string, rese
 		return nil, false, err
 	}
 
-	targets, _ := e.db.ListShareTargets(ctx, shareID)
 	seen := make(map[string]bool)
 	rebuilt := false
 	var urls []protocol.ShareURL
@@ -1302,6 +1855,12 @@ func (e *Engine) UpdateShare(ctx context.Context, opts UpdateShareOptions) error
 	if vis == protocol.VisibilityLinkOnly && opts.PublicProfileVisible {
 		return protocol.NewError(protocol.ErrPublicProfileNotAllowed)
 	}
+	if vis == protocol.VisibilitySelectedDomains && len(opts.Domains) == 0 {
+		return protocol.NewError(protocol.ErrBadRequest, "指定域模式下请至少选择一个目标域")
+	}
+	if opts.ServerIDs != nil && len(*opts.ServerIDs) == 0 && (vis != protocol.VisibilitySelectedDomains || len(opts.Domains) == 0) {
+		return protocol.NewError(protocol.ErrBadRequest, "请至少选择一个目标服务端")
+	}
 	if opts.Title != "" {
 		rec.Title = opts.Title
 	}
@@ -1343,22 +1902,96 @@ func (e *Engine) UpdateShare(ctx context.Context, opts UpdateShareOptions) error
 	}
 
 	targets, _ := e.db.ListShareTargets(ctx, rec.ShareID)
-	seen := make(map[string]bool)
+	existingServers := make(map[string]bool)
 	for _, t := range targets {
-		if seen[t.ServerID] {
-			continue
+		existingServers[t.ServerID] = true
+	}
+
+	// 计算本次期望同步的目标服务端集合：
+	// 1. 显式传入 opts.ServerIDs 时以之为准（并合并 selected_domains 指向的服务端）；
+	// 2. 未传入 opts.ServerIDs 时保留既有目标，并兼容合并 selected_domains 新选中的服务端；
+	// 3. 若既有目标已清空（原服务端被删除导致的孤儿分享），自动选择当前在线服务端补发。
+	desiredMap := make(map[string]*ServerConn)
+	var desiredOrder []*ServerConn
+	addDesired := func(sc *ServerConn) {
+		if sc == nil || desiredMap[sc.serverID] != nil {
+			return
 		}
-		seen[t.ServerID] = true
-		e.mu.RLock()
-		sc := e.servers[t.ServerID]
-		e.mu.RUnlock()
-		if sc == nil || !sc.IsConnected() {
+		desiredMap[sc.serverID] = sc
+		desiredOrder = append(desiredOrder, sc)
+	}
+
+	if opts.ServerIDs != nil {
+		for _, sc := range e.selectTargetServers(*opts.ServerIDs) {
+			addDesired(sc)
+		}
+		if vis == protocol.VisibilitySelectedDomains {
+			for _, sc := range e.resolveServersByDomains(opts.Domains) {
+				addDesired(sc)
+			}
+		}
+	} else {
+		for sid := range existingServers {
+			e.mu.RLock()
+			sc := e.servers[sid]
+			e.mu.RUnlock()
+			addDesired(sc)
+		}
+		if vis == protocol.VisibilitySelectedDomains {
+			for _, sc := range e.resolveServersByDomains(opts.Domains) {
+				addDesired(sc)
+			}
+		}
+		if len(desiredOrder) == 0 {
+			for _, sc := range e.selectTargetServers(nil) {
+				if !sc.IsConnected() {
+					continue
+				}
+				if vis == protocol.VisibilityAllDomains {
+					sc.mu.RLock()
+					hasDom := len(sc.joinedDomains) > 0
+					sc.mu.RUnlock()
+					if !hasDom {
+						continue
+					}
+				}
+				addDesired(sc)
+			}
+		}
+	}
+
+	// 若明确移除了旧目标服务端，先撤回远端条目并清理本地目标
+	if opts.ServerIDs != nil {
+		for oldSID := range existingServers {
+			if desiredMap[oldSID] != nil {
+				continue
+			}
+			e.mu.RLock()
+			oldSC := e.servers[oldSID]
+			e.mu.RUnlock()
+			if oldSC != nil && oldSC.IsConnected() {
+				_, _ = oldSC.Call(ctx, protocol.MsgShareDelete, protocol.ShareDeleteReq{ShareID: rec.ShareID})
+			}
+			_ = e.db.DeleteShareTargetsByServer(ctx, rec.ShareID, oldSID)
+			delete(existingServers, oldSID)
+		}
+	}
+
+	for _, sc := range desiredOrder {
+		if !sc.IsConnected() {
 			continue
 		}
 		var domains []string
 		wrapped := make(map[string]string)
 		if vis != protocol.VisibilityLinkOnly {
 			domains = e.pickDomainsForServer(sc, PublishOptions{VisibilityMode: vis, Domains: opts.Domains})
+			if len(domains) == 0 {
+				if existingServers[sc.serverID] {
+					_, _ = sc.Call(ctx, protocol.MsgShareDelete, protocol.ShareDeleteReq{ShareID: rec.ShareID})
+					_ = e.db.DeleteShareTargetsByServer(ctx, rec.ShareID, sc.serverID)
+				}
+				continue
+			}
 			for _, dn := range domains {
 				sc.mu.RLock()
 				dr := sc.joinedDomains[dn]
@@ -1379,6 +2012,15 @@ func (e *Engine) UpdateShare(ctx context.Context, opts UpdateShareOptions) error
 				}
 			}
 		}
+
+		// 新追加的目标服务端直接执行完整发布
+		if !existingServers[sc.serverID] {
+			if _, _, err := e.publishRecordToServer(ctx, sc, rec, domains); err != nil {
+				return err
+			}
+			continue
+		}
+
 		reqTitle := rec.Title
 		if rec.E2EEEnabled {
 			reqTitle = ""
@@ -1398,6 +2040,13 @@ func (e *Engine) UpdateShare(ctx context.Context, opts UpdateShareOptions) error
 			UpdatedAt:            rec.UpdatedAt,
 		})
 		if err != nil {
+			var pe *protocol.ProtocolError
+			if errors.As(err, &pe) && pe.Code == protocol.ErrShareNotFound {
+				if _, _, pubErr := e.publishRecordToServer(ctx, sc, rec, domains); pubErr != nil {
+					return pubErr
+				}
+				continue
+			}
 			return err
 		}
 		var resp protocol.SharePublishResp

@@ -13,7 +13,7 @@
 - **Web Crypto 原生密码学**：
   - 节点握手采用原生 Web Crypto `Ed25519` 验签，与 Go/Dart 客户端完全互通。
   - 服务端内部口令/提取码/域认证密钥落库哈希使用原生 `PBKDF2-SHA256`（`100,000` 次迭代，避免 64 MiB Argon2id 触碰 Workers 128 MiB 内存上限），客户端协议零感知。
-- **外部 STUN / 可选轻量中转**：内置 UDP STUN 关闭，默认下发 `stun:stun.cloudflare.com:3478`（可通过 `MSHARE_ICE_SERVERS_JSON` 自定义 STUN/TURN）；中转默认关闭（`MSHARE_RELAY_ENABLED=false`），管理后台可热开关并实时广播 `server.capabilities.updated`。
+- **外部 STUN / 可选轻量中转**：内置 UDP STUN 关闭，默认下发内置 5 组公开 STUN（`stun.cloudflare.com:3478`、`stun.chat.bilibili.com:3478`、`stun.l.google.com:19302`、`stun1.l.google.com:19302`、`global.stun.twilio.com:3478`，可通过 `MSHARE_ICE_SERVERS_JSON` 覆盖或追加自定义 TURN）；中转默认关闭（`MSHARE_RELAY_ENABLED=false`），管理后台可热开关并实时广播 `server.capabilities.updated`。
 
 ---
 

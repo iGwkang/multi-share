@@ -40,24 +40,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _confirmRemoveServer(BuildContext context, String serverId, String serverName) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dctx) => AlertDialog(
-        title: const Text('移除服务端'),
-        content: Text('确定移除服务端「$serverName」吗？移除后该服务端上的域连接将被断开。'),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(dctx).pop(false), child: const Text('取消')),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.of(dctx).danger),
-            onPressed: () => Navigator.of(dctx).pop(true),
-            child: const Text('确认移除'),
-          ),
-        ],
-      ),
+    final orphanCount = widget.state.shares.where((s) => s.isOnlyOnServer(serverId)).length;
+    final res = await showConfirmRemoveServerDialog(
+      context,
+      serverName,
+      orphanShareCount: orphanCount,
     );
-    if (ok == true) {
-      await widget.state.api?.removeServer(serverId);
+    if (!res.confirmed) return;
+    try {
+      await widget.state.api?.removeServer(
+        serverId,
+        deleteOrphanShares: res.deleteOrphanShares,
+      );
       await widget.state.refreshAll();
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('移除失败：$e')));
     }
   }
 
