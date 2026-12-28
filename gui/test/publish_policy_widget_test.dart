@@ -357,6 +357,207 @@ void main() {
     expect(find.textContaining('2.00 KiB/s'), findsOneWidget);
     expect(find.byIcon(Icons.pause), findsOneWidget);
     expect(find.byIcon(Icons.play_arrow), findsOneWidget);
-    expect(find.byIcon(Icons.stop), findsNWidgets(2));
+    expect(find.byIcon(Icons.stop), findsOneWidget);
+    expect(find.byIcon(Icons.close), findsOneWidget);
   });
+
+  testWidgets('TransfersScreen 移除含 .part 任务弹窗确认与默认勾选、无 .part 直接移除及已取消文案', (tester) async {
+    final deletedCalls = <(String, bool)>[];
+    var shouldFail = false;
+    final fakeApi = _FakeTransferApi(
+      onDelete: (taskId, deleteFile) async {
+        if (shouldFail) {
+          throw const ApiException('INTERNAL', '文件被占用');
+        }
+        deletedCalls.add((taskId, deleteFile));
+      },
+    );
+    final state = _FakeTransferState(fakeApi);
+    state.transfers = const [
+      TransferTask(
+        taskId: 't-part',
+        direction: 'download',
+        shareId: 's1',
+        shareUrl: 'https://share.example.com/s/1',
+        title: 'partial.zip',
+        savePath: '/tmp/partial.zip',
+        totalBytes: 1000,
+        transferredBytes: 400,
+        transportMode: 'lan',
+        status: 'paused',
+        hasPartFile: true,
+        errorCode: '',
+        errorMessage: '',
+        updatedAt: 3,
+      ),
+      TransferTask(
+        taskId: 't-no-part',
+        direction: 'download',
+        shareId: 's2',
+        shareUrl: 'https://share.example.com/s/2',
+        title: 'done.zip',
+        savePath: '/tmp/done.zip',
+        totalBytes: 1000,
+        transferredBytes: 1000,
+        transportMode: 'lan',
+        status: 'completed',
+        hasPartFile: false,
+        errorCode: '',
+        errorMessage: '',
+        updatedAt: 2,
+      ),
+      TransferTask(
+        taskId: 't-cancelled',
+        direction: 'download',
+        shareId: 's3',
+        shareUrl: 'https://share.example.com/s/3',
+        title: 'cancel.zip',
+        savePath: '/tmp/cancel.zip',
+        totalBytes: 1000,
+        transferredBytes: 100,
+        transportMode: 'lan',
+        status: 'cancelled',
+        hasPartFile: false,
+        errorCode: '',
+        errorMessage: '',
+        updatedAt: 1,
+      ),
+    ];
+
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: TransfersScreen(state: state))));
+    await tester.pumpAndSettle();
+
+    // 验证 cancelled 显示简体中文「已取消」
+    expect(find.textContaining('已取消'), findsOneWidget);
+    expect(find.textContaining('cancelled'), findsNothing);
+
+    final closeButtons = find.byIcon(Icons.close);
+    expect(closeButtons, findsNWidgets(3));
+
+    // 1. 含 .part 文件：点击移除弹窗，默认勾选，提示丢失断点位图，点取消不调用接口
+    await tester.tap(closeButtons.at(0));
+    await tester.pumpAndSettle();
+    expect(find.text('移除传输任务'), findsOneWidget);
+    expect(find.textContaining('断点位图'), findsOneWidget);
+    final cbDefault = tester.widget<CheckboxListTile>(find.byKey(const Key('checkbox_delete_part_file')));
+    expect(cbDefault.value, isTrue);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(deletedCalls, isEmpty);
+
+    // 2. 默认勾选确认移除 -> deleteFile: true
+    await tester.tap(closeButtons.at(0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认移除'));
+    await tester.pumpAndSettle();
+    expect(deletedCalls, [('t-part', true)]);
+
+    // 3. 取消勾选确认移除 -> deleteFile: false
+    await tester.tap(closeButtons.at(0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('checkbox_delete_part_file')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认移除'));
+    await tester.pumpAndSettle();
+    expect(deletedCalls.last, ('t-part', false));
+
+    // 4. 无 .part 文件（completed）：不弹窗直接移除
+    await tester.tap(closeButtons.at(1));
+    await tester.pumpAndSettle();
+    expect(find.text('移除传输任务'), findsNothing);
+    expect(deletedCalls.last, ('t-no-part', false));
+
+    // 5. 移除失败时弹出错误提示
+    shouldFail = true;
+    await tester.tap(closeButtons.at(1));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('移除失败：'), findsOneWidget);
+  });
+
+  testWidgets('LinkPreviewDialog 在 closeOnConfirm 模式下点击确认下载立即关闭弹窗并回传参数', (tester) async {
+    LinkDownloadRequest? poppedReq;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (ctx) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () async {
+                poppedReq = await showDialog<LinkDownloadRequest>(
+                  context: ctx,
+                  builder: (_) => LinkPreviewDialog(
+                    initialUrl: 'https://share.example.com/s/dir2',
+                    defaultOutputDir: '/downloads',
+                    closeOnConfirm: true,
+                    onInspect: ({
+                      required String url,
+                      String passcode = '',
+                      String domainName = '',
+                      String domainPassword = '',
+                    }) async =>
+                        const LinkInspection(
+                      rawUrl: 'https://share.example.com/s/dir2',
+                      serverBaseUrl: 'https://share.example.com',
+                      shareToken: 'dir2',
+                      hasHashKey: false,
+                      decryptedName: '资料包',
+                      estimatedPath: 'webrtc',
+                      meta: {
+                        'unlocked': true,
+                        'kind': 'folder',
+                        'total_size': 4096,
+                        'file_count': 2,
+                        'publisher_online': true,
+                        'relay_enabled': false,
+                        'publisher_nickname': '主机B',
+                      },
+                      entries: [
+                        ManifestEntry(index: 0, path: 'a.txt', size: 1024),
+                        ManifestEntry(index: 1, path: 'b.txt', size: 3072),
+                      ],
+                    ),
+                  ),
+                );
+              },
+              child: const Text('打开弹窗'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('打开弹窗'));
+    await tester.pumpAndSettle();
+    expect(find.byType(LinkPreviewDialog), findsOneWidget);
+
+    await tester.tap(find.textContaining('b.txt'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('btn_confirm_download')));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(LinkPreviewDialog), findsNothing);
+    expect(poppedReq, isNotNull);
+    expect(poppedReq!.rawUrl, 'https://share.example.com/s/dir2');
+    expect(poppedReq!.outputDir, '/downloads');
+    expect(poppedReq!.fileIndex, 1);
+    expect(poppedReq!.zipMode, isFalse);
+  });
+}
+
+class _FakeTransferApi extends LocalApiClient {
+  final Future<void> Function(String taskId, bool deleteFile) onDelete;
+
+  _FakeTransferApi({required this.onDelete}) : super(port: 0, token: 'test');
+
+  @override
+  Future<void> deleteTransfer(String taskId, {bool deleteFile = false}) => onDelete(taskId, deleteFile);
+}
+
+class _FakeTransferState extends AppState {
+  _FakeTransferState(LocalApiClient client) : super(bridge: CoreBridge(), platform: PlatformService()) {
+    api = client;
+  }
+
+  @override
+  Future<void> refreshAll() async {}
 }

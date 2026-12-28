@@ -290,11 +290,12 @@ class _MultiShareAppState extends State<MultiShareApp> {
   Future<void> _openLinkPreviewDialog({String? initialUrl}) async {
     final ctx = _navKey.currentContext;
     if (ctx == null || _state.api == null) return;
-    await showDialog<void>(
+    final req = await showDialog<LinkDownloadRequest>(
       context: ctx,
       builder: (_) => LinkPreviewDialog(
         initialUrl: initialUrl,
         defaultOutputDir: _state.defaultDownloadDir,
+        closeOnConfirm: true,
         onInspect: ({
           required String url,
           String passcode = '',
@@ -307,29 +308,42 @@ class _MultiShareAppState extends State<MultiShareApp> {
           domainName: domainName,
           domainPassword: domainPassword,
         ),
-        onDownload: ({
-          required String rawUrl,
-          required String outputDir,
-          String passcode = '',
-          String domainName = '',
-          String domainPassword = '',
-          int fileIndex = 0,
-          bool zipMode = false,
-        }) async {
-          final r = await _state.api!.downloadLink(
-            rawUrl: rawUrl,
-            outputDir: outputDir,
-            passcode: passcode,
-            domainName: domainName,
-            domainPassword: domainPassword,
-            fileIndex: fileIndex,
-            zipMode: zipMode,
-          );
-          await _state.refreshAll();
-          return r;
-        },
       ),
     );
+    if (req == null || !mounted) return;
+    // 关闭弹窗后立即切到「传输队列」页，并在后台发起下载
+    setState(() => _selectedIndex = 2);
+    unawaited(_runBackgroundDownload(req));
+  }
+
+  Future<void> _runBackgroundDownload(LinkDownloadRequest req) async {
+    final api = _state.api;
+    if (api == null) return;
+    void showSnack(String msg, {Duration duration = const Duration(seconds: 4)}) {
+      if (!mounted) return;
+      final navCtx = _navKey.currentContext;
+      if (navCtx == null || !navCtx.mounted) return;
+      ScaffoldMessenger.maybeOf(navCtx)?.showSnackBar(
+        SnackBar(content: Text(msg), duration: duration),
+      );
+    }
+
+    try {
+      final r = await api.downloadLink(
+        rawUrl: req.rawUrl,
+        outputDir: req.outputDir,
+        passcode: req.passcode,
+        domainName: req.domainName,
+        domainPassword: req.domainPassword,
+        fileIndex: req.fileIndex,
+        zipMode: req.zipMode,
+      );
+      await _state.refreshAll();
+      showSnack('下载完成（链路：${transportLabel(r.transportMode)}）：${r.savePath}');
+    } catch (e) {
+      await _state.refreshAll();
+      showSnack('下载失败：$e', duration: const Duration(seconds: 5));
+    }
   }
 
   List<_NavItemData> _buildNavItems() {

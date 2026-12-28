@@ -20,6 +20,8 @@ import {
 import {
   DefaultAccessTicketTTLSec,
   DefaultRelayTicketTTLSec,
+  MsgDirectAnswer,
+  MsgDirectOffer,
   MsgRelayOpen,
   MsgRTCAnswer,
   MsgRTCICE,
@@ -27,6 +29,7 @@ import {
   MsgWSAuth,
   RelayModeHTTPStream,
   RelayModeWSTunnel,
+  type DirectSignalPayload,
   type EncryptedManifestWrapper,
   type Envelope,
   type Manifest,
@@ -518,6 +521,23 @@ export function handleGuestSignalMessage(
         hub.sendToNode(att.publisherNodeId, env.type, out);
       } catch {
         // 对齐 Go api.go 行为
+      }
+      return;
+    }
+    case MsgDirectOffer:
+    case MsgDirectAnswer: {
+      const p = env.payload as DirectSignalPayload | undefined;
+      if (!p || typeof p !== "object") return;
+      const out: DirectSignalPayload = {
+        ...p,
+        share_id: att.shareId,
+        from_id: att.guestId,
+        target_node_id: att.publisherNodeId,
+      };
+      try {
+        hub.sendToNode(att.publisherNodeId, env.type, out);
+      } catch (err) {
+        sendEvent(ws, "error", toProtocolError(err).toJSON(), now);
       }
       return;
     }

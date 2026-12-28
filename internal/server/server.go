@@ -21,7 +21,7 @@ import (
 
 // 同步说明：修改 Go 服务端协议、路由、错误码、Schema 或 Version 时，
 // 必须同步更新 workers-server/（映射表与校验规则见根目录 AGENTS.md）。
-const Version = "1.0.0-rc1"
+const Version = "1.0.0-rc2"
 
 // App 聚合 mshare-server 所有运行组件，便于主程序与端到端测试共同复用。
 type App struct {

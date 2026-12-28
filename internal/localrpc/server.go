@@ -392,7 +392,12 @@ func (s *Server) buildMux() *http.ServeMux {
 		writeJSON(w, http.StatusOK, map[string]any{"save_path": savePath, "transport_mode": mode})
 	})
 	mux.HandleFunc("DELETE /local/v1/transfers", func(w http.ResponseWriter, r *http.Request) {
-		_ = eng.DB().DeleteTransferTask(r.Context(), r.URL.Query().Get("task_id"))
+		q := r.URL.Query()
+		deleteFile := q.Get("delete_file") == "true" || q.Get("delete_file") == "1"
+		if err := eng.DeleteTransferTask(r.Context(), q.Get("task_id"), deleteFile); err != nil {
+			writeErr(w, err)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 

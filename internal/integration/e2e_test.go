@@ -372,13 +372,13 @@ func TestE2EWebRTCP2PZipAndTombstoneRenew(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 通过真实 WebRTC P2P 下载流式 ZIP
+	// 通过真实客户端间 P2P（IPv6/UPnP TCP+TLS → QUIC → WebRTC）下载流式 ZIP
 	outDir := t.TempDir()
 	zipPath, mode, err := recv.DownloadLink(ctx, core.DownloadLinkOptions{
 		RawURL: res.URLs[0].ShareURL, OutputDir: outDir, ZipMode: true,
 	})
-	if err != nil || mode != "webrtc" {
-		t.Fatalf("WebRTC P2P ZIP 下载失败: mode=%s err=%v", mode, err)
+	if err != nil || (mode != "direct_tcp" && mode != "quic" && mode != "webrtc") {
+		t.Fatalf("P2P ZIP 下载失败: mode=%s err=%v", mode, err)
 	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil || len(zr.File) != 2 {
@@ -591,18 +591,18 @@ func TestE2ELANFirstRoutingAndFallback(t *testing.T) {
 		t.Fatalf("LAN 直连下载内容不一致")
 	}
 
-	// 2. 清空 LAN 发现后自动降级至 WebRTC P2P
+	// 2. 清空 LAN 发现后自动降级至公网直连 TCP+TLS / QUIC / WebRTC P2P
 	disc.peers = nil
 	savePath2, mode2, err := recv.DownloadLink(ctx, core.DownloadLinkOptions{
 		RawURL:    res.URLs[0].ShareBaseURL,
 		OutputDir: t.TempDir(),
 	})
-	if err != nil || mode2 != "webrtc" {
-		t.Fatalf("LAN 未命中时期望降级 WebRTC，实际 mode=%s err=%v", mode2, err)
+	if err != nil || (mode2 != "direct_tcp" && mode2 != "quic" && mode2 != "webrtc") {
+		t.Fatalf("LAN 未命中时期望降级直连 P2P，实际 mode=%s err=%v", mode2, err)
 	}
 	got2, _ := os.ReadFile(savePath2)
 	if !bytes.Equal(got2, payload) {
-		t.Fatalf("降级 WebRTC 下载内容不一致")
+		t.Fatalf("降级直连 P2P 下载内容不一致")
 	}
 }
 

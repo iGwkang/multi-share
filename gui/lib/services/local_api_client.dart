@@ -234,8 +234,9 @@ class LocalApiClient {
     });
   }
 
-  Future<void> deleteTransfer(String taskId) async {
-    await _request('DELETE', '/local/v1/transfers?task_id=${Uri.encodeQueryComponent(taskId)}');
+  Future<void> deleteTransfer(String taskId, {bool deleteFile = false}) async {
+    final q = deleteFile ? '&delete_file=true' : '';
+    await _request('DELETE', '/local/v1/transfers?task_id=${Uri.encodeQueryComponent(taskId)}$q');
   }
 
   Future<({bool lanOpen, int lanPort, List<LanPeer> peers})> listLanPeers() async {

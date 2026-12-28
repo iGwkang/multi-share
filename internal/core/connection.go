@@ -469,6 +469,11 @@ func (sc *ServerConn) handleEvent(env *protocol.Envelope) {
 		if json.Unmarshal(env.Payload, &p) == nil {
 			sc.engine.handleIncomingRTCICE(p)
 		}
+	case protocol.MsgDirectOffer:
+		var p protocol.DirectSignalPayload
+		if json.Unmarshal(env.Payload, &p) == nil {
+			go sc.engine.handleIncomingDirectOffer(sc, p)
+		}
 	case protocol.MsgRelayOpen:
 		var evt protocol.RelayOpenEvent
 		if json.Unmarshal(env.Payload, &evt) == nil {

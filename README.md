@@ -6,7 +6,7 @@
 
 **跨平台、自托管、P2P 优先的文件与文本分享工具**
 
-![Version](https://img.shields.io/badge/version-v1.0.0--rc1-2563EB?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.0.0--rc2-2563EB?style=flat-square)
 ![Go](https://img.shields.io/badge/Go-1.26%2B%20%28Zero%20CGO%29-00ADD8?style=flat-square)
 ![Flutter](https://img.shields.io/badge/Flutter-Win%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20iOS-02569B?style=flat-square)
 ![Cloudflare Workers](https://img.shields.io/badge/Server-Go%20%7C%20Cloudflare%20Workers-F38020?style=flat-square)

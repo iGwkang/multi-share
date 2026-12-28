@@ -71,6 +71,8 @@ const (
 	MsgRTCOffer     = "rtc.offer"
 	MsgRTCAnswer    = "rtc.answer"
 	MsgRTCICE       = "rtc.ice"
+	MsgDirectOffer  = "direct.offer"
+	MsgDirectAnswer = "direct.answer"
 	MsgRelayRequest = "relay.request"
 	MsgRelayOpen    = "relay.open"
 
@@ -453,6 +455,29 @@ type RTCICEPayload struct {
 	TargetNodeID string       `json:"target_node_id,omitempty"`
 	FromID       string       `json:"from_id,omitempty"`
 	Candidate    RTCCandidate `json:"candidate"`
+}
+
+// QUICLane 描述单条并行 ICE+QUIC 通道的候选凭据。
+type QUICLane struct {
+	ICEUfrag      string   `json:"ice_ufrag"`
+	ICEPwd        string   `json:"ice_pwd"`
+	ICECandidates []string `json:"ice_candidates"`
+}
+
+// DirectSignalPayload 为客户端间公网 IPv6/UPnP TCP+TLS 与 ICE+QUIC 直连协商信令（仅在已鉴权会话间点对点转发，严禁落库或写入公开响应）。
+type DirectSignalPayload struct {
+	SessionID     string     `json:"session_id"`
+	ShareID       string     `json:"share_id"`
+	TargetNodeID  string     `json:"target_node_id,omitempty"`
+	FromID        string     `json:"from_id,omitempty"`
+	TCPEndpoints  []string   `json:"tcp_endpoints,omitempty"`
+	AuthToken     string     `json:"auth_token,omitempty"`
+	QUICSupported bool       `json:"quic_supported,omitempty"`
+	QUICAuthToken string     `json:"quic_auth_token,omitempty"`
+	ICEUfrag      string     `json:"ice_ufrag,omitempty"`
+	ICEPwd        string     `json:"ice_pwd,omitempty"`
+	ICECandidates []string   `json:"ice_candidates,omitempty"`
+	QUICLanes     []QUICLane `json:"quic_lanes,omitempty"`
 }
 
 // RelayRequestReq / RelaySessionResp / RelayOpenEvent 为中转会话申请与通知。

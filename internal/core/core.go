@@ -27,6 +27,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/iGwkang/multi-share/internal/crypto"
 	"github.com/iGwkang/multi-share/internal/storage/clientdb"
+	"github.com/iGwkang/multi-share/internal/transport/direct"
 	"github.com/iGwkang/multi-share/internal/transport/lan"
 	trelay "github.com/iGwkang/multi-share/internal/transport/relay"
 	"github.com/iGwkang/multi-share/internal/transport/transfer"
@@ -34,7 +35,7 @@ import (
 	"github.com/iGwkang/multi-share/pkg/protocol"
 )
 
-const Version = "1.0.0-rc1"
+const Version = "1.0.0-rc2"
 
 // 默认内置服务端（首次初始化节点身份时自动写入一次；支持编译期 -ldflags -X 覆盖，
 // 或通过 Options.DisableDefaultServer / 环境变量 MSHARE_DISABLE_DEFAULT_SERVER=1 禁用）。
@@ -205,6 +206,8 @@ type Engine struct {
 	savedDownloadOpts map[string]DownloadLinkOptions
 	listeners         []chan Event
 	lanSrv            *lan.Server
+	directSrv         *direct.Server
+	directShareSC     map[string]*ServerConn // shareID -> 签发直连令牌的 ServerConn（用于 MaxDownloads 预扣）
 	lanOpen           bool
 	lanPin            string
 	ctx               context.Context
@@ -337,6 +340,7 @@ func New(opts Options) (*Engine, error) {
 		lanDiscovery:      disc,
 		servers:           make(map[string]*ServerConn),
 		rtcPeers:          make(map[string]*webrtc.PeerConn),
+		directShareSC:     make(map[string]*ServerConn),
 		activeTransfers:   make(map[string]*activeTransfer),
 		savedDownloadOpts: make(map[string]DownloadLinkOptions),
 		ctx:               engCtx,
@@ -426,10 +430,27 @@ func (e *Engine) Start() error {
 	if !e.disableLAN {
 		_ = e.restartLANServer(false, "", false)
 	}
+	if !e.disableP2P {
+		if ds, err := direct.StartServer(e.nodeID, e.pub, e.priv, func(shareID string, fc *direct.DirectTCPFrameConn) {
+			e.mu.RLock()
+			sc := e.directShareSC[shareID]
+			e.mu.RUnlock()
+			provider, _, _, _, perr := e.buildProvider(sc, shareID)
+			if perr != nil {
+				_ = fc.Close()
+				return
+			}
+			_ = transfer.ServeFrameConn(fc, provider)
+		}); err == nil {
+			e.mu.Lock()
+			e.directSrv = ds
+			e.mu.Unlock()
+		}
+	}
 	return nil
 }
 
-// Close 优雅退出全部连接、LAN 服务与数据库。
+// Close 优雅退出全部连接、LAN/直连服务与数据库。
 func (e *Engine) Close() error {
 	e.cancel()
 	e.mu.Lock()
@@ -439,12 +460,17 @@ func (e *Engine) Close() error {
 	}
 	ls := e.lanSrv
 	e.lanSrv = nil
+	ds := e.directSrv
+	e.directSrv = nil
 	e.mu.Unlock()
 	for _, sc := range srvs {
 		sc.Stop()
 	}
 	if ls != nil {
 		_ = ls.Close()
+	}
+	if ds != nil {
+		_ = ds.Close()
 	}
 	return e.db.Close()
 }
@@ -2377,6 +2403,187 @@ func (e *Engine) handleIncomingRTCICE(p protocol.RTCICEPayload) {
 	}
 }
 
+// 发布端处理客户端间 direct.offer：返回公网 IPv6/UPnP TCP+TLS 端点并按需启动 ICE+QUIC 大带宽接收。
+func (e *Engine) handleIncomingDirectOffer(sc *ServerConn, offer protocol.DirectSignalPayload) {
+	if e.disableP2P {
+		return
+	}
+	provider, _, _, _, err := e.buildProvider(sc, offer.ShareID)
+	if err != nil {
+		return
+	}
+	ans := protocol.DirectSignalPayload{
+		SessionID:    offer.SessionID,
+		ShareID:      offer.ShareID,
+		TargetNodeID: offer.FromID,
+	}
+
+	e.mu.Lock()
+	ds := e.directSrv
+	e.directShareSC[offer.ShareID] = sc
+	e.mu.Unlock()
+	if ds != nil {
+		if eps := ds.AdvertisedEndpoints(); len(eps) > 0 {
+			if tok, err := ds.Tokens().Issue(offer.ShareID, 30*time.Second); err == nil {
+				ans.TCPEndpoints = eps
+				ans.AuthToken = tok
+			}
+		}
+	}
+
+	// 并行多通道（优先使用 quic_lanes；兼容旧单通道字段）
+	remoteLanes := offer.QUICLanes
+	if len(remoteLanes) == 0 && offer.ICEUfrag != "" && offer.ICEPwd != "" {
+		remoteLanes = []protocol.QUICLane{{
+			ICEUfrag:      offer.ICEUfrag,
+			ICEPwd:        offer.ICEPwd,
+			ICECandidates: offer.ICECandidates,
+		}}
+	}
+	if offer.QUICSupported && len(remoteLanes) > 0 {
+		laneCount := len(remoteLanes)
+		if laneCount > direct.DefaultQUICConns {
+			laneCount = direct.DefaultQUICConns
+		}
+		if agents, localLanes, err := direct.GatherQUICPool(sc.Capabilities().ICEServers, laneCount, 2500*time.Millisecond); err == nil {
+			if qTok, terr := crypto.RandomToken(32); terr == nil {
+				ans.QUICSupported = true
+				ans.QUICAuthToken = qTok
+				ans.QUICLanes = localLanes
+				ans.ICEUfrag = localLanes[0].ICEUfrag
+				ans.ICEPwd = localLanes[0].ICEPwd
+				ans.ICECandidates = localLanes[0].ICECandidates
+				for i := 0; i < len(agents) && i < len(remoteLanes); i++ {
+					ag := agents[i]
+					rl := remoteLanes[i]
+					go func() {
+						qCtx, qCancel := context.WithTimeout(e.ctx, 20*time.Second)
+						defer qCancel()
+						qfc, aerr := direct.AcceptQUIC(qCtx, ag, rl.ICEUfrag, rl.ICEPwd, rl.ICECandidates, qTok, e.nodeID, e.pub, e.priv)
+						if aerr != nil {
+							return
+						}
+						_ = transfer.ServeFrameConn(qfc, provider)
+					}()
+				}
+			} else {
+				for _, ag := range agents {
+					_ = ag.Close()
+				}
+			}
+		}
+	}
+
+	if len(ans.TCPEndpoints) == 0 && !ans.QUICSupported {
+		return
+	}
+	_ = sc.SendEvent(protocol.MsgDirectAnswer, ans)
+}
+
+func (e *Engine) tryDialDirectOrQUIC(ctx context.Context, srvURL, token, ticket string, meta *protocol.PublicShareResp) ([]webrtc.FrameConn, string, error) {
+	wsHeaders := http.Header{}
+	if ticket != "" {
+		wsHeaders.Set("Authorization", "Bearer "+ticket)
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 8 * time.Second}
+	conn, _, err := dialer.DialContext(ctx, toWSURL(srvURL, "/api/v1/public/shares/"+url.PathEscape(token)+"/signal"), wsHeaders)
+	if err != nil {
+		return nil, "", err
+	}
+	defer conn.Close()
+
+	sessionID := newID()
+	offer := protocol.DirectSignalPayload{
+		SessionID: sessionID,
+		ShareID:   meta.ShareID,
+	}
+
+	agents, localLanes, poolErr := direct.GatherQUICPool(meta.ICEServers, direct.DefaultQUICConns, 2500*time.Millisecond)
+	if poolErr == nil && len(localLanes) > 0 {
+		offer.QUICSupported = true
+		offer.QUICLanes = localLanes
+		offer.ICEUfrag = localLanes[0].ICEUfrag
+		offer.ICEPwd = localLanes[0].ICEPwd
+		offer.ICECandidates = localLanes[0].ICECandidates
+	}
+	closeAgents := func() {
+		for _, ag := range agents {
+			if ag != nil {
+				_ = ag.Close()
+			}
+		}
+		agents = nil
+	}
+
+	if err := conn.WriteJSON(&protocol.Envelope{
+		V:       protocol.ProtocolVersion,
+		Type:    protocol.MsgDirectOffer,
+		TS:      time.Now().UnixMilli(),
+		Payload: mustJSON(offer),
+	}); err != nil {
+		closeAgents()
+		return nil, "", err
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	var ans protocol.DirectSignalPayload
+	gotAns := false
+	for {
+		var env protocol.Envelope
+		if err := conn.ReadJSON(&env); err != nil {
+			break
+		}
+		if env.Type == protocol.MsgDirectAnswer {
+			var p protocol.DirectSignalPayload
+			if json.Unmarshal(env.Payload, &p) == nil && p.SessionID == sessionID {
+				ans = p
+				gotAns = true
+				break
+			}
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	if !gotAns {
+		closeAgents()
+		return nil, "", errors.New("对端不支持直连 TCP/QUIC 协商")
+	}
+
+	// 1. 优先尝试公网 IPv6 / UPnP 直连 TCP+TLS（完全绕开 UDP QoS 与 SCTP）
+	if len(ans.TCPEndpoints) > 0 && ans.AuthToken != "" {
+		if fc, derr := direct.DialRace(ctx, ans.TCPEndpoints, ans.AuthToken, meta.PublisherNodeID, e.nodeID, e.pub, e.priv); derr == nil {
+			closeAgents()
+			return []webrtc.FrameConn{fc}, "direct_tcp", nil
+		}
+	}
+
+	// 2. IPv6 / UPnP TCP 不可直连时，回退至多通道并行 ICE 打洞 + 大带宽模式 QUIC
+	remoteLanes := ans.QUICLanes
+	if len(remoteLanes) == 0 && ans.ICEUfrag != "" && ans.ICEPwd != "" {
+		remoteLanes = []protocol.QUICLane{{
+			ICEUfrag:      ans.ICEUfrag,
+			ICEPwd:        ans.ICEPwd,
+			ICECandidates: ans.ICECandidates,
+		}}
+	}
+	if len(agents) > 0 && ans.QUICSupported && ans.QUICAuthToken != "" && len(remoteLanes) > 0 {
+		qCtx, qCancel := context.WithTimeout(ctx, 12*time.Second)
+		defer qCancel()
+		qfcs, qerr := direct.DialQUICPool(qCtx, agents, remoteLanes, ans.QUICAuthToken, meta.PublisherNodeID, e.nodeID, e.pub, e.priv)
+		agents = nil // 所有权已转移给 DialQUICPool（失败时内部已关闭全部 agent）
+		if qerr == nil && len(qfcs) > 0 {
+			out := make([]webrtc.FrameConn, len(qfcs))
+			for i, c := range qfcs {
+				out[i] = c
+			}
+			return out, "quic", nil
+		}
+		return nil, "", qerr
+	}
+
+	closeAgents()
+	return nil, "", errors.New("公网直连 TCP 与 QUIC 均不可用")
+}
+
 func (e *Engine) handleIncomingRelayOpen(sc *ServerConn, evt protocol.RelayOpenEvent) {
 	provider, paths, names, archName, err := e.buildProvider(sc, evt.ShareID)
 	if err != nil {
@@ -2844,7 +3051,32 @@ func (e *Engine) DownloadLink(ctx context.Context, opts DownloadLinkOptions) (st
 		}
 	}
 
-	// 1. 尝试 WebRTC P2P
+	// 1. 尝试客户端间公网 IPv6 / UPnP 直连 TCP+TLS，失败后自动回退至 16 通道并行大带宽 QUIC
+	if !e.disableP2P {
+		if fcs, mode, err := e.tryDialDirectOrQUIC(dlCtx, srvURL, token, ticket, meta); err == nil {
+			defer func() {
+				for _, c := range fcs {
+					_ = c.Close()
+				}
+			}()
+			task.TransportMode = mode
+			saveTask("running", mode, -1, existingBM, nil)
+			bm, derr := transfer.DownloadParallel(fcs, makeDLOpts(chunkSize, !resuming, 0, false))
+			if derr == nil {
+				saveTask("completed", mode, entry.Size, bm, nil)
+				return savePath, mode, nil
+			}
+			if handled, cerr := checkPausedOrCancelled(bm); handled {
+				return "", mode, cerr
+			}
+			if len(bm) > 0 && !opts.ZipMode && transfer.CompletedBytes(bm, entry.Size, chunkSize) > 0 {
+				existingBM = bm
+				resuming = true
+			}
+		}
+	}
+
+	// 2. 尝试 WebRTC P2P（兼容旧版发布端）
 	if !e.disableP2P {
 		if pc, err := e.dialWebRTCGuest(dlCtx, srvURL, token, ticket, meta); err == nil {
 			defer pc.Close()
@@ -2931,7 +3163,7 @@ func (e *Engine) DownloadLink(ctx context.Context, opts DownloadLinkOptions) (st
 	return "", "", pe
 }
 
-// ListTransferTasks 返回全部传输任务并注入活跃任务的实时速率（speed_bps）。
+// ListTransferTasks 返回全部传输任务，注入活跃任务的实时速率（speed_bps）并探测本地 .part 文件。
 func (e *Engine) ListTransferTasks(ctx context.Context) ([]clientdb.TransferTaskRecord, error) {
 	tasks, err := e.db.ListTransferTasks(ctx)
 	if err != nil {
@@ -2944,7 +3176,47 @@ func (e *Engine) ListTransferTasks(ctx context.Context) ([]clientdb.TransferTask
 		}
 	}
 	e.mu.RUnlock()
+	for i := range tasks {
+		if tasks[i].Status != "completed" && tasks[i].SavePath != "" {
+			if info, statErr := os.Stat(tasks[i].SavePath + ".part"); statErr == nil && !info.IsDir() {
+				tasks[i].HasPartFile = true
+			}
+		}
+	}
 	return tasks, nil
+}
+
+// DeleteTransferTask 移除传输任务记录；若任务仍在运行则拒绝，deleteFile=true 时同步删除未完成的 .part 文件。
+func (e *Engine) DeleteTransferTask(ctx context.Context, taskID string, deleteFile bool) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return protocol.NewError(protocol.ErrBadRequest, "task_id 不能为空")
+	}
+	e.mu.RLock()
+	_, active := e.activeTransfers[taskID]
+	e.mu.RUnlock()
+	if active {
+		return protocol.NewError(protocol.ErrBadRequest, "任务正在传输中，请先暂停或取消后再移除")
+	}
+	rec, err := e.db.GetTransferTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if rec == nil {
+		return nil
+	}
+	if deleteFile && rec.SavePath != "" {
+		if err := os.Remove(rec.SavePath + ".part"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("删除本地未完成文件失败: %w", err)
+		}
+	}
+	if err := e.db.DeleteTransferTask(ctx, taskID); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	delete(e.savedDownloadOpts, taskID)
+	e.mu.Unlock()
+	return nil
 }
 
 // PauseTransfer 暂停正在进行的下载任务（保留 .part 文件与分片位图以供断点续传）。

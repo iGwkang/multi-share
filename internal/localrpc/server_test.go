@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -110,6 +112,81 @@ func TestLocalRPCSecurityAndSettings(t *testing.T) {
 		t.Fatalf("非法 action 应返回 400，实际: %d", rBadAct.StatusCode)
 	}
 	_ = rBadAct.Body.Close()
+
+	// 验证 GET /local/v1/transfers has_part_file 与 DELETE delete_file 语义
+	partDir := t.TempDir()
+	keepSave := filepath.Join(partDir, "keep.bin")
+	delSave := filepath.Join(partDir, "del.bin")
+	doneSave := filepath.Join(partDir, "done.bin")
+	if err := os.WriteFile(keepSave+".part", []byte("1234"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(delSave+".part", []byte("5678"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(doneSave+".part", []byte("9999"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng.DB().SaveTransferTask(context.Background(), &clientdb.TransferTaskRecord{
+		TaskID: "task-keep", Direction: "download", ShareID: "sh1", Title: "keep.bin",
+		SavePath: keepSave, Status: "paused", CreatedAt: nowMs, UpdatedAt: nowMs,
+	})
+	_ = eng.DB().SaveTransferTask(context.Background(), &clientdb.TransferTaskRecord{
+		TaskID: "task-del", Direction: "download", ShareID: "sh2", Title: "del.bin",
+		SavePath: delSave, Status: "failed", CreatedAt: nowMs, UpdatedAt: nowMs,
+	})
+	_ = eng.DB().SaveTransferTask(context.Background(), &clientdb.TransferTaskRecord{
+		TaskID: "task-done", Direction: "download", ShareID: "sh3", Title: "done.bin",
+		SavePath: doneSave, Status: "completed", CreatedAt: nowMs, UpdatedAt: nowMs,
+	})
+	reqList, _ := http.NewRequest("GET", base+"/local/v1/transfers", nil)
+	reqList.Header.Set("Authorization", "Bearer "+hs.Token)
+	rList, err := http.DefaultClient.Do(reqList)
+	if err != nil || rList.StatusCode != http.StatusOK {
+		t.Fatalf("查询传输列表失败: %v %v", rList, err)
+	}
+	var listResp struct {
+		Transfers []clientdb.TransferTaskRecord `json:"transfers"`
+	}
+	_ = json.NewDecoder(rList.Body).Decode(&listResp)
+	_ = rList.Body.Close()
+	hasPart := map[string]bool{}
+	for _, tk := range listResp.Transfers {
+		hasPart[tk.TaskID] = tk.HasPartFile
+	}
+	if !hasPart["task-keep"] || !hasPart["task-del"] || hasPart["task-done"] || hasPart["task-test-1"] {
+		t.Fatalf("has_part_file 探测结果不符合预期: %+v", hasPart)
+	}
+
+	// 不带 delete_file：删记录但保留 .part
+	reqDelKeepTask, _ := http.NewRequest("DELETE", base+"/local/v1/transfers?task_id=task-keep", nil)
+	reqDelKeepTask.Header.Set("Authorization", "Bearer "+hs.Token)
+	rDelKeepTask, err := http.DefaultClient.Do(reqDelKeepTask)
+	if err != nil || rDelKeepTask.StatusCode != http.StatusOK {
+		t.Fatalf("仅移除传输记录失败: %v %v", rDelKeepTask, err)
+	}
+	_ = rDelKeepTask.Body.Close()
+	if got, _ := eng.DB().GetTransferTask(context.Background(), "task-keep"); got != nil {
+		t.Fatalf("task-keep 记录应已删除")
+	}
+	if _, err := os.Stat(keepSave + ".part"); err != nil {
+		t.Fatalf("未传 delete_file 时应保留 .part 文件: %v", err)
+	}
+
+	// 带 delete_file=true：同时删除记录与 .part
+	reqDelBoth, _ := http.NewRequest("DELETE", base+"/local/v1/transfers?task_id=task-del&delete_file=true", nil)
+	reqDelBoth.Header.Set("Authorization", "Bearer "+hs.Token)
+	rDelBoth, err := http.DefaultClient.Do(reqDelBoth)
+	if err != nil || rDelBoth.StatusCode != http.StatusOK {
+		t.Fatalf("移除记录并删除 .part 失败: %v %v", rDelBoth, err)
+	}
+	_ = rDelBoth.Body.Close()
+	if got, _ := eng.DB().GetTransferTask(context.Background(), "task-del"); got != nil {
+		t.Fatalf("task-del 记录应已删除")
+	}
+	if _, err := os.Stat(delSave + ".part"); !os.IsNotExist(err) {
+		t.Fatalf("delete_file=true 时应已删除 .part 文件，实际 err=%v", err)
+	}
 
 	// 验证 DELETE /local/v1/servers 默认保留本地孤儿分享，以及 delete_orphan_shares=true 同步清理
 	_ = eng.DB().SaveServer(context.Background(), &clientdb.ServerRecord{

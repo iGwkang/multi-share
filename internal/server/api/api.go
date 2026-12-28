@@ -701,6 +701,17 @@ func (sr *ServerRouter) handleGuestSignalWS(w http.ResponseWriter, r *http.Reque
 			p.FromID = guestID
 			p.TargetNodeID = rec.NodeID
 			_ = sr.hub.SendToNode(rec.NodeID, env.Type, p)
+		case protocol.MsgDirectOffer, protocol.MsgDirectAnswer:
+			var p protocol.DirectSignalPayload
+			if err := json.Unmarshal(env.Payload, &p); err != nil {
+				continue
+			}
+			p.ShareID = rec.ShareID
+			p.FromID = guestID
+			p.TargetNodeID = rec.NodeID
+			if err := sr.hub.SendToNode(rec.NodeID, env.Type, p); err != nil {
+				_ = sendEnv("error", err.(*protocol.ProtocolError))
+			}
 		}
 	}
 }

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"time"
 
+	"github.com/pion/transport/v5"
+	"github.com/pion/transport/v5/stdnet"
 	pionwebrtc "github.com/pion/webrtc/v4"
 	"github.com/iGwkang/multi-share/pkg/protocol"
 )
@@ -17,16 +20,85 @@ const (
 	BufferedAmountHighWater    = 16 * 1024 * 1024
 
 	// SCTP 高吞吐参数（1000 Mbps / 高 BDP 场景，RFC 9653 Zero-Checksum 仅在双端宣告支持时生效）
+	// 注：不强制抬高 MinCwnd，避免对端仍使用默认 64 KiB UDP 缓冲或弱网丢包时出现持续溢出重传风暴
 	SCTPMaxReceiveBufferSize = 16 * 1024 * 1024
 	SCTPMaxMessageSize       = protocol.MaxChunkSize
 	SCTPRTOMin               = 200 * time.Millisecond
 	SCTPRTOMax               = 10 * time.Second
-	SCTPMinCwnd              = 256 * 1024
 	SCTPCwndCAStep           = 16 * 1024
 	SCTPFastRtxWnd           = 16 * 1024
 
+	// OS UDP 内核收发缓冲区目标大小（Windows 默认仅 64 KiB，大块 SCTP 突发会直接丢包）
+	UDPSocketBufferSize = 8 * 1024 * 1024
+
 	recvQueueSize = 1024
 )
+
+type udpBufNet struct {
+	*stdnet.Net
+	bufSize int
+}
+
+func (n *udpBufNet) tuneUDP(pc net.PacketConn) {
+	if uc, ok := pc.(*net.UDPConn); ok {
+		_ = uc.SetReadBuffer(n.bufSize)
+		_ = uc.SetWriteBuffer(n.bufSize)
+	}
+}
+
+func (n *udpBufNet) ListenPacket(network, address string) (net.PacketConn, error) {
+	pc, err := n.Net.ListenPacket(network, address)
+	if err == nil {
+		n.tuneUDP(pc)
+	}
+	return pc, err
+}
+
+func (n *udpBufNet) ListenUDP(network string, locAddr *net.UDPAddr) (transport.UDPConn, error) {
+	uc, err := n.Net.ListenUDP(network, locAddr)
+	if err == nil {
+		if c, ok := uc.(*net.UDPConn); ok {
+			_ = c.SetReadBuffer(n.bufSize)
+			_ = c.SetWriteBuffer(n.bufSize)
+		}
+	}
+	return uc, err
+}
+
+func (n *udpBufNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transport.UDPConn, error) {
+	uc, err := n.Net.DialUDP(network, laddr, raddr)
+	if err == nil {
+		if c, ok := uc.(*net.UDPConn); ok {
+			_ = c.SetReadBuffer(n.bufSize)
+			_ = c.SetWriteBuffer(n.bufSize)
+		}
+	}
+	return uc, err
+}
+
+type udpBufListenConfig struct {
+	base    transport.ListenConfig
+	bufSize int
+}
+
+func (c udpBufListenConfig) Listen(ctx context.Context, network, address string) (net.Listener, error) {
+	return c.base.Listen(ctx, network, address)
+}
+
+func (c udpBufListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	pc, err := c.base.ListenPacket(ctx, network, address)
+	if err == nil {
+		if uc, ok := pc.(*net.UDPConn); ok {
+			_ = uc.SetReadBuffer(c.bufSize)
+			_ = uc.SetWriteBuffer(c.bufSize)
+		}
+	}
+	return pc, err
+}
+
+func (n *udpBufNet) CreateListenConfig(d *net.ListenConfig) transport.ListenConfig {
+	return udpBufListenConfig{base: n.Net.CreateListenConfig(d), bufSize: n.bufSize}
+}
 
 var (
 	webrtcAPIOnce sync.Once
@@ -36,12 +108,14 @@ var (
 func getWebRTCAPI() *pionwebrtc.API {
 	webrtcAPIOnce.Do(func() {
 		var se pionwebrtc.SettingEngine
+		if baseNet, err := stdnet.NewNet(); err == nil {
+			se.SetNet(&udpBufNet{Net: baseNet, bufSize: UDPSocketBufferSize})
+		}
 		se.SetSCTPMaxReceiveBufferSize(SCTPMaxReceiveBufferSize)
 		se.SetSCTPMaxMessageSize(SCTPMaxMessageSize)
 		se.EnableSCTPZeroChecksum(true)
 		se.SetSCTPRTOMin(SCTPRTOMin)
 		se.SetSCTPRTOMax(SCTPRTOMax)
-		se.SetSCTPMinCwnd(SCTPMinCwnd)
 		se.SetSCTPCwndCAStep(SCTPCwndCAStep)
 		se.SetSCTPFastRtxWnd(SCTPFastRtxWnd)
 		webrtcAPI = pionwebrtc.NewAPI(pionwebrtc.WithSettingEngine(se))

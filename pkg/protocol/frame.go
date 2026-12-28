@@ -178,6 +178,7 @@ type ChunkReqPayload struct {
 	FileIndex  uint32       `json:"file_index"`
 	ChunkSize  uint32       `json:"chunk_size"`
 	Ranges     []ChunkRange `json:"ranges"`
+	NoHash     bool         `json:"no_hash,omitempty"`
 }
 
 type ChunkAckPayload struct {

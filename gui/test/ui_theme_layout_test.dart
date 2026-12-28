@@ -37,7 +37,7 @@ class _FakeDomainsApiClient implements LocalApiClient {
         nickname: '测试终端',
         publicProfileToken: 'pub_tok_demo',
         lanOpen: false,
-        version: '1.0.0-rc1',
+        version: '1.0.0-rc2',
         servers: servers,
       );
 
@@ -66,7 +66,7 @@ void main() {
       nickname: '开发工作站',
       publicProfileToken: 'pub_tok_demo',
       lanOpen: false,
-      version: '1.0.0-rc1',
+      version: '1.0.0-rc2',
       servers: [
         ServerStatus(
           serverId: 's1',
@@ -208,7 +208,7 @@ void main() {
       nickname: '测试终端',
       publicProfileToken: 'pub_tok_demo',
       lanOpen: false,
-      version: '1.0.0-rc1',
+      version: '1.0.0-rc2',
       servers: [
         ServerStatus(
           serverId: 's_long_1',
@@ -279,7 +279,7 @@ void main() {
       nickname: '测试终端',
       publicProfileToken: 'pub_tok_demo',
       lanOpen: false,
-      version: '1.0.0-rc1',
+      version: '1.0.0-rc2',
       servers: [
         ServerStatus(
           serverId: 's1',

@@ -300,6 +300,7 @@ class TransferTask {
   final int speedBps;
   final String transportMode;
   final String status;
+  final bool hasPartFile;
   final String errorCode;
   final String errorMessage;
   final int updatedAt;
@@ -316,6 +317,7 @@ class TransferTask {
     this.speedBps = 0,
     required this.transportMode,
     required this.status,
+    this.hasPartFile = false,
     required this.errorCode,
     required this.errorMessage,
     required this.updatedAt,
@@ -333,6 +335,7 @@ class TransferTask {
         speedBps: ((j['speed_bps'] ?? 0) as num).toInt(),
         transportMode: (j['transport_mode'] ?? '') as String,
         status: (j['status'] ?? '') as String,
+        hasPartFile: (j['has_part_file'] ?? false) as bool,
         errorCode: (j['error_code'] ?? '') as String,
         errorMessage: (j['error_message'] ?? '') as String,
         updatedAt: ((j['updated_at'] ?? 0) as num).toInt(),
@@ -708,6 +711,10 @@ String transportLabel(String mode) {
   switch (mode) {
     case 'lan':
       return '局域网直连';
+    case 'direct_tcp':
+      return '公网直连 TCP';
+    case 'quic':
+      return 'QUIC P2P';
     case 'webrtc':
       return 'WebRTC P2P';
     case 'relay':

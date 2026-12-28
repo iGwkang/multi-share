@@ -234,6 +234,7 @@ type TransferTaskRecord struct {
 	BitmapBlob       []byte `json:"-"`
 	TransportMode    string `json:"transport_mode"`
 	Status           string `json:"status"`
+	HasPartFile      bool   `json:"has_part_file"`
 	ErrorCode        string `json:"error_code"`
 	ErrorMessage     string `json:"error_message"`
 	CreatedAt        int64  `json:"created_at"`

@@ -403,6 +403,8 @@ func (h *Hub) dispatch(ctx context.Context, s *ClientSession, env *protocol.Enve
 		h.handleRTCSDP(s, env)
 	case protocol.MsgRTCICE:
 		h.handleRTCICE(s, env)
+	case protocol.MsgDirectOffer, protocol.MsgDirectAnswer:
+		h.handleDirectSignal(s, env)
 	case protocol.MsgRelayRequest:
 		h.handleRelayRequest(ctx, s, env)
 	default:
@@ -1077,6 +1079,20 @@ func (h *Hub) handleRTCICE(s *ClientSession, env *protocol.Envelope) {
 	}
 	p.FromID = s.nodeID
 	_ = h.routeRTC(p.TargetNodeID, env.Type, p)
+	_ = s.sendOK(env.ID, map[string]bool{"forwarded": true})
+}
+
+func (h *Hub) handleDirectSignal(s *ClientSession, env *protocol.Envelope) {
+	var p protocol.DirectSignalPayload
+	if err := json.Unmarshal(env.Payload, &p); err != nil || p.TargetNodeID == "" {
+		_ = s.sendErr(env.ID, protocol.NewError(protocol.ErrBadRequest))
+		return
+	}
+	p.FromID = s.nodeID
+	if err := h.routeRTC(p.TargetNodeID, env.Type, p); err != nil {
+		_ = s.sendErr(env.ID, err.(*protocol.ProtocolError))
+		return
+	}
 	_ = s.sendOK(env.ID, map[string]bool{"forwarded": true})
 }
 

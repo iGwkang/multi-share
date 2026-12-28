@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iGwkang/multi-share/internal/crypto"
@@ -224,10 +226,12 @@ func sendFileRanges(fc webrtc.FrameConn, streamID uint32, p *ShareProvider, req 
 	hashHex := ""
 	if streamHash {
 		hashHex = hex.EncodeToString(hasher.Sum(nil))
-	} else if _, err := f.Seek(0, io.SeekStart); err == nil {
-		fh := sha256.New()
-		_, _ = io.Copy(fh, f)
-		hashHex = hex.EncodeToString(fh.Sum(nil))
+	} else if !req.NoHash {
+		if _, err := f.Seek(0, io.SeekStart); err == nil {
+			fh := sha256.New()
+			_, _ = io.Copy(fh, f)
+			hashHex = hex.EncodeToString(fh.Sum(nil))
+		}
 	}
 	done, _ := protocol.NewJSONFrame(protocol.FrameTransferDone, streamID, protocol.TransferDonePayload{
 		FileIndex:  req.FileIndex,
@@ -666,4 +670,334 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// splitMissingRanges 将待下载的缺失区间按分片数量均匀切分为最多 parts 组连续区间（供多连接并发拉取）。
+func splitMissingRanges(ranges []protocol.ChunkRange, parts int) [][]protocol.ChunkRange {
+	if parts <= 1 || len(ranges) == 0 {
+		return [][]protocol.ChunkRange{ranges}
+	}
+	var total uint64
+	for _, rg := range ranges {
+		if rg.EndChunk >= rg.StartChunk {
+			total += uint64(rg.EndChunk-rg.StartChunk) + 1
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+	if uint64(parts) > total {
+		parts = int(total)
+	}
+	buckets := make([][]protocol.ChunkRange, parts)
+	base := total / uint64(parts)
+	rem := total % uint64(parts)
+	bucketIdx := 0
+	bucketLeft := base
+	if rem > 0 {
+		bucketLeft++
+		rem--
+	}
+	for _, rg := range ranges {
+		cur := rg.StartChunk
+		end := rg.EndChunk
+		for cur <= end && bucketIdx < parts {
+			avail := uint64(end-cur) + 1
+			take := avail
+			if take > bucketLeft {
+				take = bucketLeft
+			}
+			subEnd := cur + uint32(take-1)
+			buckets[bucketIdx] = append(buckets[bucketIdx], protocol.ChunkRange{
+				StartChunk: cur,
+				EndChunk:   subEnd,
+			})
+			cur = subEnd + 1
+			bucketLeft -= take
+			if bucketLeft == 0 {
+				bucketIdx++
+				if bucketIdx < parts {
+					bucketLeft = base
+					if rem > 0 {
+						bucketLeft++
+						rem--
+					}
+				}
+			}
+		}
+	}
+	return buckets
+}
+
+// DownloadParallel 使用多条并发 FrameConn（如 4 条并行 ICE+QUIC 连接）分段并行拉取同一文件，
+// 突破 Windows/单核 userspace UDP 吞吐上限，同时保持位图断点续传与 SHA-256 完整校验。
+func DownloadParallel(conns []webrtc.FrameConn, opts DownloadOptions) ([]byte, error) {
+	if len(conns) == 0 {
+		return opts.ExistingBM, fmt.Errorf("无可用并发连接")
+	}
+	if opts.ZipMode || len(conns) == 1 || opts.TotalSize < 4*1024*1024 {
+		// 小文件或 ZIP 流式下载退回单连接（关闭多余连接）
+		for i := 1; i < len(conns); i++ {
+			_ = conns[i].Close()
+		}
+		return DownloadViaFrameConn(conns[0], opts)
+	}
+
+	if opts.ChunkSize == 0 {
+		opts.ChunkSize = protocol.WebRTCChunkSize
+	}
+	if err := os.MkdirAll(filepath.Dir(opts.SavePath), 0o755); err != nil {
+		for _, fc := range conns {
+			_ = fc.Close()
+		}
+		return nil, err
+	}
+
+	// 先在主连接完成 META_RESP 协商，确定统一 chunkSize（确保全部并发连接使用同一分片网格）
+	ctx := opts.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stopCancel := make(chan struct{})
+	defer close(stopCancel)
+	go func() {
+		select {
+		case <-pCtx.Done():
+			for _, fc := range conns {
+				_ = fc.Close()
+			}
+		case <-stopCancel:
+		}
+	}()
+
+	type metaInit struct {
+		streamPrefix []byte
+		resp         protocol.MetaRespPayload
+	}
+	metas := make([]metaInit, len(conns))
+	var metaWG sync.WaitGroup
+	metaErrs := make([]error, len(conns))
+	for i, fc := range conns {
+		metaWG.Add(1)
+		go func(idx int, c webrtc.FrameConn) {
+			defer metaWG.Done()
+			req, _ := protocol.NewJSONFrame(protocol.FrameMetaReq, 1, protocol.MetaReqPayload{
+				ShareID:    opts.ShareID,
+				TransferID: opts.TransferID,
+			})
+			if err := c.SendFrame(req); err != nil {
+				metaErrs[idx] = err
+				return
+			}
+			mf, err := c.RecvFrame()
+			if err != nil {
+				metaErrs[idx] = err
+				return
+			}
+			if mf.MsgType == protocol.FrameTransferErr {
+				var pe protocol.ProtocolError
+				_ = json.Unmarshal(mf.Payload, &pe)
+				metaErrs[idx] = &pe
+				return
+			}
+			if mf.MsgType != protocol.FrameMetaResp {
+				metaErrs[idx] = fmt.Errorf("期望 META_RESP，实际 0x%02x", mf.MsgType)
+				return
+			}
+			var mr protocol.MetaRespPayload
+			_ = json.Unmarshal(mf.Payload, &mr)
+			var sp []byte
+			if mr.StreamPrefix != "" {
+				sp, _ = base64.RawURLEncoding.DecodeString(mr.StreamPrefix)
+			}
+			metas[idx] = metaInit{streamPrefix: sp, resp: mr}
+		}(i, fc)
+	}
+	metaWG.Wait()
+	for _, err := range metaErrs {
+		if err != nil {
+			cancel()
+			return opts.ExistingBM, err
+		}
+	}
+
+	if opts.AutoChunkSize && len(opts.ExistingBM) == 0 {
+		negotiated := NegotiateChunkSize(opts.PreferredChunkSize, metas[0].resp.MaxChunkSize, opts.MaxMessageSize, opts.IsWebRTC)
+		opts.ChunkSize = negotiated
+		if opts.OnChunkSize != nil {
+			opts.OnChunkSize(negotiated)
+		}
+	}
+
+	totalChunks := uint32(1)
+	if opts.TotalSize > 0 {
+		totalChunks = uint32((opts.TotalSize + int64(opts.ChunkSize) - 1) / int64(opts.ChunkSize))
+	}
+	bm := opts.ExistingBM
+	if len(bm) != len(NewBitmap(totalChunks)) {
+		bm = NewBitmap(totalChunks)
+	}
+	ranges := MissingRanges(bm, totalChunks)
+	partPath := opts.SavePath + ".part"
+	if len(ranges) == 0 {
+		for _, fc := range conns {
+			_ = fc.Close()
+		}
+		if err := os.Rename(partPath, opts.SavePath); err != nil {
+			return bm, err
+		}
+		return bm, nil
+	}
+
+	stripes := splitMissingRanges(ranges, len(conns))
+	for i := len(stripes); i < len(conns); i++ {
+		_ = conns[i].Close()
+	}
+
+	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		cancel()
+		return bm, err
+	}
+	defer f.Close()
+
+	var bmMu sync.Mutex
+	var transferred atomic.Int64
+	transferred.Store(CompletedBytes(bm, opts.TotalSize, opts.ChunkSize))
+
+	var firstErr error
+	var errOnce sync.Once
+	setErr := func(e error) {
+		errOnce.Do(func() {
+			firstErr = e
+			cancel()
+		})
+	}
+
+	var wg sync.WaitGroup
+	for i, rg := range stripes {
+		wg.Add(1)
+		go func(idx int, stripeRanges []protocol.ChunkRange) {
+			defer wg.Done()
+			fc := conns[idx]
+			defer fc.Close()
+			sp := metas[idx].streamPrefix
+
+			cr, _ := protocol.NewJSONFrame(protocol.FrameChunkReq, 1, protocol.ChunkReqPayload{
+				ShareID:    opts.ShareID,
+				TransferID: opts.TransferID,
+				FileIndex:  opts.FileIndex,
+				ChunkSize:  opts.ChunkSize,
+				Ranges:     stripeRanges,
+				NoHash:     true, // 并发分段模式下跳过发送端重复全盘哈希，统一由接收端完结时校验
+			})
+			if err := fc.SendFrame(cr); err != nil {
+				setErr(err)
+				return
+			}
+
+			var writeBuf []byte
+			var writeStartOff int64
+			var pendingChunks []uint32
+			lastFlush := time.Now()
+			flush := func() error {
+				if len(writeBuf) == 0 {
+					return nil
+				}
+				if _, werr := f.WriteAt(writeBuf, writeStartOff); werr != nil {
+					return werr
+				}
+				bmMu.Lock()
+				for _, ci := range pendingChunks {
+					SetBit(bm, ci)
+				}
+				bmMu.Unlock()
+				writeBuf = writeBuf[:0]
+				pendingChunks = pendingChunks[:0]
+				lastFlush = time.Now()
+				return nil
+			}
+
+			for {
+				fr, rerr := fc.RecvFrame()
+				if rerr != nil {
+					_ = flush()
+					if pCtx.Err() != nil {
+						setErr(pCtx.Err())
+					} else {
+						setErr(rerr)
+					}
+					return
+				}
+				switch fr.MsgType {
+				case protocol.FrameChunkData:
+					data := fr.Payload
+					if opts.E2EEEnabled {
+						isFinal := fr.ChunkIndex == totalChunks-1
+						var derr error
+						data, derr = crypto.DecryptChunk(opts.ContentKey, sp, opts.ShareID, fr.FileIndex, fr.ChunkIndex, isFinal, data)
+						if derr != nil {
+							_ = flush()
+							setErr(derr)
+							return
+						}
+					}
+					frOff := int64(fr.Offset)
+					if len(writeBuf) > 0 && writeStartOff+int64(len(writeBuf)) != frOff {
+						if ferr := flush(); ferr != nil {
+							setErr(ferr)
+							return
+						}
+					}
+					if len(writeBuf) == 0 {
+						writeStartOff = frOff
+					}
+					writeBuf = append(writeBuf, data...)
+					pendingChunks = append(pendingChunks, fr.ChunkIndex)
+					curTotal := transferred.Add(int64(len(data)))
+					if len(writeBuf) >= coalesceWriteBufferSize || time.Since(lastFlush) >= 200*time.Millisecond {
+						if ferr := flush(); ferr != nil {
+							setErr(ferr)
+							return
+						}
+					}
+					if opts.OnProgress != nil {
+						bmMu.Lock()
+						opts.OnProgress(curTotal, bm)
+						bmMu.Unlock()
+					}
+				case protocol.FrameTransferDone:
+					if ferr := flush(); ferr != nil {
+						setErr(ferr)
+					}
+					return
+				case protocol.FrameTransferErr:
+					_ = flush()
+					var pe protocol.ProtocolError
+					_ = json.Unmarshal(fr.Payload, &pe)
+					setErr(&pe)
+					return
+				}
+			}
+		}(i, rg)
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return bm, firstErr
+	}
+	_ = f.Close()
+	if opts.ExpectedSHA != "" {
+		gotSHA, err := fileSHA256(partPath)
+		if err != nil || gotSHA != opts.ExpectedSHA {
+			return bm, protocol.NewError(protocol.ErrChecksumMismatch)
+		}
+	}
+	if err := os.Rename(partPath, opts.SavePath); err != nil {
+		return bm, err
+	}
+	return bm, nil
 }

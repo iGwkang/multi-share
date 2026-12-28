@@ -1,6 +1,6 @@
 {
   "name": "mshare-server-worker",
-  "version": "1.0.0-rc1",
+  "version": "1.0.0-rc2",
   "private": true,
   "type": "module",
   "description": "multi-share Cloudflare Workers + Durable Objects (SQLite) 服务端实现",

@@ -21,6 +21,26 @@ class TransfersScreen extends StatelessWidget {
     }
   }
 
+  Future<void> _remove(BuildContext context, TransferTask t) async {
+    var deleteFile = false;
+    if (t.hasPartFile) {
+      final res = await showConfirmRemoveTransferDialog(
+        context,
+        t.title,
+        savePath: t.savePath,
+      );
+      if (!res.confirmed) return;
+      deleteFile = res.deleteFile;
+    }
+    try {
+      await state.api?.deleteTransfer(t.taskId, deleteFile: deleteFile);
+      await state.refreshAll();
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('移除失败：$e')));
+    }
+  }
+
   String _statusLabel(String status) {
     switch (status) {
       case 'running':
@@ -33,7 +53,7 @@ class TransfersScreen extends StatelessWidget {
         return '已完成';
       case 'failed':
         return '传输失败';
-      case 'canceled':
+      case 'cancelled':
         return '已取消';
       default:
         return status;
@@ -154,20 +174,18 @@ class TransfersScreen extends StatelessWidget {
                                     icon: const Icon(Icons.play_arrow, size: 19),
                                     onPressed: () => _control(context, t.taskId, 'resume'),
                                   ),
-                                if (isRunning || isPaused)
+                                if (isRunning)
                                   IconButton(
                                     tooltip: '取消并清理临时文件',
                                     icon: const Icon(Icons.stop, size: 19),
                                     onPressed: () => _control(context, t.taskId, 'cancel'),
                                   ),
-                                IconButton(
-                                  tooltip: '移除记录',
-                                  icon: const Icon(Icons.close, size: 19),
-                                  onPressed: () async {
-                                    await state.api?.deleteTransfer(t.taskId);
-                                    await state.refreshAll();
-                                  },
-                                ),
+                                if (!isRunning)
+                                  IconButton(
+                                    tooltip: '移除记录',
+                                    icon: const Icon(Icons.close, size: 19),
+                                    onPressed: () => _remove(context, t),
+                                  ),
                               ],
                             ),
                             const SizedBox(height: 12),

@@ -302,6 +302,8 @@ class EmptyStateView extends StatelessWidget {
 PillTone transportTone(String mode) {
   switch (mode) {
     case 'lan':
+    case 'direct_tcp':
+    case 'quic':
       return PillTone.success;
     case 'webrtc':
       return PillTone.info;
@@ -396,4 +398,78 @@ Future<({bool confirmed, bool deleteOrphanShares})> showConfirmRemoveServerDialo
     ),
   );
   return (confirmed: ok == true, deleteOrphanShares: ok == true && deleteOrphans);
+}
+
+/// 弹出移除传输任务确认框（存在未完成 .part 文件时提示是否同步删除）。
+Future<({bool confirmed, bool deleteFile})> showConfirmRemoveTransferDialog(
+  BuildContext context,
+  String title, {
+  String savePath = '',
+}) async {
+  var deleteFile = true;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (dctx) => StatefulBuilder(
+      builder: (dctx, setLocal) {
+        final c = AppColors.of(dctx);
+        final textTheme = Theme.of(dctx).textTheme;
+        return AlertDialog(
+          title: const Text('移除传输任务'),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('确定移除「$title」的传输记录吗？'),
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: c.warningSoft,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: c.warning.withValues(alpha: 0.4)),
+                  ),
+                  child: Text(
+                    '移除记录后将丢失断点位图。若保留本地未完成的 .part 文件，后续无法继续断点续传，下次重新下载时会覆盖该文件。',
+                    style: textTheme.bodySmall?.copyWith(color: c.warningText),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                CheckboxListTile(
+                  key: const Key('checkbox_delete_part_file'),
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  value: deleteFile,
+                  onChanged: (v) => setLocal(() => deleteFile = v ?? false),
+                  title: Text(
+                    '同时删除本地未完成文件 (.part)',
+                    style: textTheme.bodySmall,
+                  ),
+                  subtitle: savePath.isNotEmpty
+                      ? Text(
+                          '$savePath.part',
+                          style: textTheme.labelSmall?.copyWith(color: c.textMuted),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        )
+                      : null,
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dctx).pop(false), child: const Text('取消')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: c.danger),
+              onPressed: () => Navigator.of(dctx).pop(true),
+              child: const Text('确认移除'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+  return (confirmed: ok == true, deleteFile: ok == true && deleteFile);
 }

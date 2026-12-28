@@ -7,10 +7,22 @@ import '../services/local_api_client.dart';
 import '../theme/app_theme.dart';
 import 'ui_kit.dart';
 
+/// 分享预览弹窗确认下载时回传的参数载荷。
+typedef LinkDownloadRequest = ({
+  String rawUrl,
+  String outputDir,
+  String passcode,
+  String domainName,
+  String domainPassword,
+  int fileIndex,
+  bool zipMode,
+});
+
 /// 分享预览与下载确认弹窗（支持目录树/单文件选择、暂存文本在线预览、域内 E2EE 密码解包与深链打开）。
 class LinkPreviewDialog extends StatefulWidget {
   final String? initialUrl;
   final String defaultOutputDir;
+  final bool closeOnConfirm;
   final Future<LinkInspection> Function({
     required String url,
     String passcode,
@@ -25,14 +37,15 @@ class LinkPreviewDialog extends StatefulWidget {
     String domainPassword,
     int fileIndex,
     bool zipMode,
-  }) onDownload;
+  })? onDownload;
 
   const LinkPreviewDialog({
     super.key,
     this.initialUrl,
     required this.defaultOutputDir,
+    this.closeOnConfirm = false,
     required this.onInspect,
-    required this.onDownload,
+    this.onDownload,
   });
 
   @override
@@ -116,13 +129,28 @@ class _LinkPreviewDialogState extends State<LinkPreviewDialog> {
   Future<void> _download() async {
     final insp = _insp;
     if (insp == null) return;
+    if (widget.closeOnConfirm) {
+      final LinkDownloadRequest req = (
+        rawUrl: _urlCtrl.text.trim(),
+        outputDir: _outputDir,
+        passcode: _passcodeCtrl.text.trim(),
+        domainName: _domainCtrl.text.trim(),
+        domainPassword: _domainPwdCtrl.text,
+        fileIndex: _selectedFileIndex,
+        zipMode: _zipMode,
+      );
+      Navigator.of(context).pop(req);
+      return;
+    }
+    final onDownload = widget.onDownload;
+    if (onDownload == null) return;
     setState(() {
       _downloading = true;
       _errorText = null;
       _doneMessage = null;
     });
     try {
-      final res = await widget.onDownload(
+      final res = await onDownload(
         rawUrl: _urlCtrl.text.trim(),
         outputDir: _outputDir,
         passcode: _passcodeCtrl.text.trim(),

@@ -33,6 +33,8 @@ import {
   MsgClientAuth,
   MsgClientGoodbye,
   MsgClientHello,
+  MsgDirectAnswer,
+  MsgDirectOffer,
   MsgDomainJoin,
   MsgDomainLeave,
   MsgPeerOffline,
@@ -60,6 +62,7 @@ import {
   VisibilityLinkOnly,
   type ClientAuth,
   type ClientHello,
+  type DirectSignalPayload,
   type DomainJoinReq,
   type DomainJoinResp,
   type DomainLeaveReq,
@@ -168,6 +171,10 @@ export async function handleControlMessage(
         return;
       case MsgRTCICE:
         handleRTCICE(hub, ws, att, env);
+        return;
+      case MsgDirectOffer:
+      case MsgDirectAnswer:
+        handleDirectSignal(hub, ws, att, env);
         return;
       case MsgRelayRequest:
         handleRelayRequest(hub, ws, att, env);
@@ -822,6 +829,17 @@ function handleRTCSDP(hub: HubContext, ws: WebSocket, att: ControlAttachment, en
     return;
   }
   const forwarded: RTCSDPPayload = { ...p, from_id: att.nodeId };
+  hub.routeRTC(p.target_node_id, env.type, forwarded);
+  sendOK(ws, env.id, { forwarded: true }, hub.now());
+}
+
+function handleDirectSignal(hub: HubContext, ws: WebSocket, att: ControlAttachment, env: Envelope): void {
+  const p = env.payload as DirectSignalPayload | undefined;
+  if (!p || typeof p !== "object" || !p.target_node_id) {
+    sendErr(ws, env.id, newError(ErrBadRequest), hub.now());
+    return;
+  }
+  const forwarded: DirectSignalPayload = { ...p, from_id: att.nodeId };
   hub.routeRTC(p.target_node_id, env.type, forwarded);
   sendOK(ws, env.id, { forwarded: true }, hub.now());
 }

@@ -2,6 +2,20 @@
 
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循语义化版本规范。
 
+## [v1.0.0-rc2] - 2026-12-28（非正式预览版）
+
+### 新增
+
+- **公网直连 TCP+TLS 与多通道并行 ICE+QUIC 传输**：新增 `internal/transport/direct` 包，支持双栈公网 IPv6 直连、纯 Go SSDP+SOAP UPnP IPv4 TCP 端口映射、一次性 256-bit 授权令牌与 Ed25519 双向互验，并在无法 TCP 直连时自动回退至多通道并行大带宽 ICE+QUIC（引入间接依赖 `github.com/quic-go/quic-go` v0.67.0）。
+- **双端直连信令同步**：Go 服务端（`pkg/protocol`、`internal/server/ws`、`internal/server/api`）与 Cloudflare Workers 镜像服务端（`workers-server/`）同步新增 `direct.offer` / `direct.answer` 点对点透传信令（含 `QUICLane`、`DirectSignalPayload`），不落库、不暴露于公开响应。
+- **多连接分段并行下载与传输优化**：`internal/transport/transfer` 新增 `DownloadParallel` 并发拉取与位图断点续传合并，`CHUNK_REQ` 支持可选 `no_hash` 字段跳过发送端重复校验；调大 WebRTC UDP 内核收发缓冲区至 8 MiB 并移除强制抬高的 `SCTPMinCwnd`。
+- **传输任务移除保护与未完成文件清理**：`GET /local/v1/transfers` 增加 `has_part_file` 探测，`DELETE /local/v1/transfers` 支持 `delete_file=true` 同步清理未完成的 `.part` 文件并拒绝移除运行中的任务；GUI 移除带 `.part` 文件的任务时弹窗确认并默认勾选删除本地未完成文件及断点位图，补齐核心与 localrpc 单测。
+
+### 优化
+
+- **后台下载交互**：Flutter GUI `LinkPreviewDialog` 新增 `closeOnConfirm` 模式，确认下载后立即关闭弹窗并切换至「传输队列」页面后台执行下载，完成后弹出链路提示；`transportLabel` 新增 `direct_tcp`（公网直连 TCP）与 `quic`（QUIC P2P）标签。
+- **状态文案修正**：修正 `transfers_screen.dart` 中 `cancelled` 状态映射，移除按钮仅对非运行中任务展示，取消按钮仅对运行中任务展示。
+
 ## [v1.0.0-rc1] - 2026-12-28（非正式预览版）
 
 ### 新增

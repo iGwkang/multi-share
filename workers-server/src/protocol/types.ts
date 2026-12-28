@@ -57,6 +57,8 @@ export const MsgServerCapabilitiesUpdated = "server.capabilities.updated";
 export const MsgRTCOffer = "rtc.offer";
 export const MsgRTCAnswer = "rtc.answer";
 export const MsgRTCICE = "rtc.ice";
+export const MsgDirectOffer = "direct.offer";
+export const MsgDirectAnswer = "direct.answer";
 export const MsgRelayRequest = "relay.request";
 export const MsgRelayOpen = "relay.open";
 
@@ -377,6 +379,27 @@ export interface RTCICEPayload {
   target_node_id?: string;
   from_id?: string;
   candidate: RTCCandidate;
+}
+
+export interface QUICLane {
+  ice_ufrag: string;
+  ice_pwd: string;
+  ice_candidates: string[];
+}
+
+export interface DirectSignalPayload {
+  session_id: string;
+  share_id: string;
+  target_node_id?: string;
+  from_id?: string;
+  tcp_endpoints?: string[];
+  auth_token?: string;
+  quic_supported?: boolean;
+  quic_auth_token?: string;
+  ice_ufrag?: string;
+  ice_pwd?: string;
+  ice_candidates?: string[];
+  quic_lanes?: QUICLane[];
 }
 
 export interface RelayRequestReq {
