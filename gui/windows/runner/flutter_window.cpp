@@ -4,6 +4,13 @@
 
 #include "flutter/generated_plugin_registrant.h"
 
+namespace {
+// 将 WM_CLOSE 延迟到消息循环顶层再执行 DestroyWindow，避免 cnativeapi 在
+// Dart FFI (native_event_delivery_complete) 回调栈内同步 SendMessageW(WM_CLOSE)
+// 时在 Dart Isolate 尚未退出前销毁 FlutterEngine，触发 Dart_EnterIsolate 崩溃。
+constexpr UINT kDeferredCloseMessage = WM_APP + 0x4D53;
+}  // namespace
+
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
@@ -51,6 +58,15 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // 在进入插件与 Flutter 分发前处理异步延迟销毁消息，确保不会在 Dart FFI 栈内重入销毁引擎。
+  if (message == kDeferredCloseMessage) {
+    deferred_close_posted_ = false;
+    if (::IsWindow(hwnd)) {
+      ::DestroyWindow(hwnd);
+    }
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -62,8 +78,20 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_CLOSE:
+      if (!deferred_close_posted_) {
+        deferred_close_posted_ = true;
+        if (!::PostMessageW(hwnd, kDeferredCloseMessage, 0, 0)) {
+          deferred_close_posted_ = false;
+          ::DestroyWindow(hwnd);
+        }
+      }
+      return 0;
+
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

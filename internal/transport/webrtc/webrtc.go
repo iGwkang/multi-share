@@ -12,10 +12,42 @@ import (
 )
 
 const (
-	// DataChannel 背压阈值（docs/protocol.md 第 5.4 节）
-	BufferedAmountLowThreshold = 512 * 1024
-	BufferedAmountHighWater    = 2 * 1024 * 1024
+	// DataChannel 背压阈值（面向千兆链路调优）
+	BufferedAmountLowThreshold = 4 * 1024 * 1024
+	BufferedAmountHighWater    = 16 * 1024 * 1024
+
+	// SCTP 高吞吐参数（1000 Mbps / 高 BDP 场景，RFC 9653 Zero-Checksum 仅在双端宣告支持时生效）
+	SCTPMaxReceiveBufferSize = 16 * 1024 * 1024
+	SCTPMaxMessageSize       = protocol.MaxChunkSize
+	SCTPRTOMin               = 200 * time.Millisecond
+	SCTPRTOMax               = 10 * time.Second
+	SCTPMinCwnd              = 256 * 1024
+	SCTPCwndCAStep           = 16 * 1024
+	SCTPFastRtxWnd           = 16 * 1024
+
+	recvQueueSize = 1024
 )
+
+var (
+	webrtcAPIOnce sync.Once
+	webrtcAPI     *pionwebrtc.API
+)
+
+func getWebRTCAPI() *pionwebrtc.API {
+	webrtcAPIOnce.Do(func() {
+		var se pionwebrtc.SettingEngine
+		se.SetSCTPMaxReceiveBufferSize(SCTPMaxReceiveBufferSize)
+		se.SetSCTPMaxMessageSize(SCTPMaxMessageSize)
+		se.EnableSCTPZeroChecksum(true)
+		se.SetSCTPRTOMin(SCTPRTOMin)
+		se.SetSCTPRTOMax(SCTPRTOMax)
+		se.SetSCTPMinCwnd(SCTPMinCwnd)
+		se.SetSCTPCwndCAStep(SCTPCwndCAStep)
+		se.SetSCTPFastRtxWnd(SCTPFastRtxWnd)
+		webrtcAPI = pionwebrtc.NewAPI(pionwebrtc.WithSettingEngine(se))
+	})
+	return webrtcAPI
+}
 
 // SignalSender 定义向上层信令通道发送 SDP/ICE 的回调。
 type SignalSender struct {
@@ -60,13 +92,13 @@ func newPeerConnBase(iceServers []protocol.ICEServer) (*PeerConn, error) {
 	cfg := pionwebrtc.Configuration{
 		ICEServers: toPionICE(iceServers),
 	}
-	pc, err := pionwebrtc.NewPeerConnection(cfg)
+	pc, err := getWebRTCAPI().NewPeerConnection(cfg)
 	if err != nil {
 		return nil, err
 	}
 	p := &PeerConn{
 		pc:      pc,
-		recvCh:  make(chan []byte, 256),
+		recvCh:  make(chan []byte, recvQueueSize),
 		closeCh: make(chan struct{}),
 		lowCh:   make(chan struct{}, 1),
 		openCh:  make(chan struct{}),
@@ -213,6 +245,18 @@ func (p *PeerConn) WaitOpen(ctx context.Context) error {
 	}
 }
 
+// MaxMessageSize 返回当前 SCTP 协商后的单消息最大字节数（未就绪返回 0）。
+func (p *PeerConn) MaxMessageSize() uint32 {
+	if p == nil || p.pc == nil {
+		return 0
+	}
+	st := p.pc.SCTP()
+	if st == nil {
+		return 0
+	}
+	return st.GetCapabilities().MaxMessageSize
+}
+
 // SendFrame 发送单个二进制分片帧，并在超过高水位时等待背压释放。
 func (p *PeerConn) SendFrame(f *protocol.Frame) error {
 	if p.dc == nil {
@@ -230,7 +274,7 @@ func (p *PeerConn) SendFrame(f *protocol.Frame) error {
 		case <-p.lowCh:
 		case <-p.closeCh:
 			return io.EOF
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
 	return p.dc.Send(raw)

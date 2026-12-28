@@ -487,9 +487,11 @@ sequenceDiagram
 | `24` | `4B` | `PayloadLen` | 载荷字节长度（最大 `2 MiB`） |
 | `28` | `PayloadLen` | `Payload` | JSON 控制体或原始 / `EnvelopeV1` 密文分片字节 |
 
-帧类型 `MsgType`：`0x01 META_REQ`、`0x02 META_RESP`、`0x03 CHUNK_REQ`（含 `{ "ranges": [{ "start_chunk", "end_chunk" }], "chunk_size": 65536 }`）、`0x04 CHUNK_DATA`、`0x05 CHUNK_ACK`、`0x06 ZIP_STREAM_REQ`（`STORE` 零压缩流式 ZIP）、`0x07 TRANSFER_DONE`（`{ "file_index", "total_bytes", "sha256" }`）、`0x08 TRANSFER_ERR`（`{ "code", "message" }`）。
+帧类型 `MsgType`：`0x01 META_REQ`、`0x02 META_RESP`（可选字段 `max_chunk_size` 声明发布端支持的最大分片字节数，新版本默认 `1 MiB`）、`0x03 CHUNK_REQ`（含 `{ "ranges": [{ "start_chunk", "end_chunk" }], "chunk_size": <negotiated> }`）、`0x04 CHUNK_DATA`、`0x05 CHUNK_ACK`、`0x06 ZIP_STREAM_REQ`（`STORE` 零压缩流式 ZIP）、`0x07 TRANSFER_DONE`（`{ "file_index", "total_bytes", "sha256" }`）、`0x08 TRANSFER_ERR`（`{ "code", "message" }`）。
 
-分片大小与控流：WebRTC DataChannel 默认 `64 KiB`（`BufferedAmountLowThreshold = 512 KiB`，高水位暂停 `2 MiB`）；LAN TCP/TLS 直连默认 `256 KiB`–`1 MiB`。
+分片大小与控流（向后兼容协商）：
+- WebRTC DataChannel：按 `META_RESP.max_chunk_size` 与 SCTP 协商的 `maxMessageSize` 动态选择分片（预留帧头与 `EnvelopeV1` 开销，旧发布端未返回 `max_chunk_size` 时封顶 `240 KiB`，常规 Chromium 默认协商 `240 KiB`，双端支持更大 `maxMessageSize` 时最高可协商至 `1 MiB`）。SCTP 接收缓冲 `16 MiB`、开启 RFC 9653 Zero-Checksum 协商、`RTO min = 200 ms`、`BufferedAmountLowThreshold = 4 MiB`、高水位暂停 `16 MiB`。
+- LAN TCP/TLS 直连：新发布端默认协商 `1 MiB` 分片（兼容旧发布端 `256 KiB`），接收端聚合写盘缓冲 `4 MiB`；浏览器端同样使用 `4 MiB` 写入聚合缓冲减少落盘 IPC 调用。
 
 ---
 

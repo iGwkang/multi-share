@@ -37,6 +37,43 @@ void main() {
     shares: [],
   );
 
+  testWidgets('发布弹窗按顶部模式只展示对应的选择按钮', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: PublishDialog(
+            servers: const [server],
+            domains: const [openDomain],
+            onPublish: (_) async => const PublishResult(
+              shareId: 'id',
+              title: 't',
+              kind: 'file',
+              totalSize: 1,
+              textCached: false,
+              urls: [],
+              warnings: [],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('选择文件'), findsOneWidget);
+    expect(find.text('选择文件夹'), findsNothing);
+    expect(find.textContaining('尚未选择文件'), findsOneWidget);
+
+    await tester.tap(find.text('文件夹'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择文件'), findsNothing);
+    expect(find.text('选择文件夹'), findsOneWidget);
+    expect(find.textContaining('尚未选择文件夹'), findsOneWidget);
+
+    await tester.tap(find.text('纯文本'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择文件'), findsNothing);
+    expect(find.text('选择文件夹'), findsNothing);
+  });
+
   testWidgets('无密码域禁止域内 E2EE，切换为仅链接可见后允许开启', (tester) async {
     await tester.pumpWidget(
       MaterialApp(

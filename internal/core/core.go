@@ -2763,16 +2763,24 @@ func (e *Engine) DownloadLink(ctx context.Context, opts DownloadLinkOptions) (st
 	var lastEmit int64
 	lastSampleTime := time.Now()
 	lastSampleBytes := initTransferred
-	makeDLOpts := func(cs uint32) transfer.DownloadOptions {
+	makeDLOpts := func(cs uint32, autoChunk bool, maxMsgSize uint32, isWebRTC bool) transfer.DownloadOptions {
 		task.ChunkSize = int(cs)
 		return transfer.DownloadOptions{
-			Ctx:         dlCtx,
-			ShareID:     meta.ShareID,
-			TransferID:  transferID,
-			FileIndex:   opts.FileIndex,
-			TotalSize:   entry.Size,
-			ExpectedSHA: entry.SHA256,
-			ChunkSize:   cs,
+			Ctx:                dlCtx,
+			ShareID:            meta.ShareID,
+			TransferID:         transferID,
+			FileIndex:          opts.FileIndex,
+			TotalSize:          entry.Size,
+			ExpectedSHA:        entry.SHA256,
+			ChunkSize:          cs,
+			AutoChunkSize:      autoChunk,
+			PreferredChunkSize: protocol.MaxChunkSize,
+			MaxMessageSize:     maxMsgSize,
+			IsWebRTC:           isWebRTC,
+			OnChunkSize: func(negotiated uint32) {
+				chunkSize = negotiated
+				task.ChunkSize = int(negotiated)
+			},
 			SavePath:    savePath,
 			E2EEEnabled: meta.E2EEEnabled,
 			ContentKey:  ck,
@@ -2821,7 +2829,7 @@ func (e *Engine) DownloadLink(ctx context.Context, opts DownloadLinkOptions) (st
 			}
 			task.TransportMode = "lan"
 			saveTask("running", "lan", initTransferred, existingBM, nil)
-			bm, err := transfer.DownloadViaFrameConn(fc, makeDLOpts(lanCS))
+			bm, err := transfer.DownloadViaFrameConn(fc, makeDLOpts(lanCS, !resuming, 0, false))
 			if err == nil {
 				saveTask("completed", "lan", entry.Size, bm, nil)
 				return savePath, "lan", nil
@@ -2829,9 +2837,8 @@ func (e *Engine) DownloadLink(ctx context.Context, opts DownloadLinkOptions) (st
 			if handled, cerr := checkPausedOrCancelled(bm); handled {
 				return "", "lan", cerr
 			}
-			if len(bm) > 0 && !opts.ZipMode {
+			if len(bm) > 0 && !opts.ZipMode && transfer.CompletedBytes(bm, entry.Size, chunkSize) > 0 {
 				existingBM = bm
-				chunkSize = lanCS
 				resuming = true
 			}
 		}
@@ -2843,7 +2850,7 @@ func (e *Engine) DownloadLink(ctx context.Context, opts DownloadLinkOptions) (st
 			defer pc.Close()
 			task.TransportMode = "webrtc"
 			saveTask("running", "webrtc", -1, existingBM, nil)
-			bm, err := transfer.DownloadViaFrameConn(pc, makeDLOpts(chunkSize))
+			bm, err := transfer.DownloadViaFrameConn(pc, makeDLOpts(chunkSize, !resuming, pc.MaxMessageSize(), true))
 			if err == nil {
 				saveTask("completed", "webrtc", entry.Size, bm, nil)
 				return savePath, "webrtc", nil
@@ -2851,7 +2858,7 @@ func (e *Engine) DownloadLink(ctx context.Context, opts DownloadLinkOptions) (st
 			if handled, cerr := checkPausedOrCancelled(bm); handled {
 				return "", "webrtc", cerr
 			}
-			if len(bm) > 0 && !opts.ZipMode {
+			if len(bm) > 0 && !opts.ZipMode && transfer.CompletedBytes(bm, entry.Size, chunkSize) > 0 {
 				existingBM = bm
 				resuming = true
 			}
@@ -2870,7 +2877,7 @@ func (e *Engine) DownloadLink(ctx context.Context, opts DownloadLinkOptions) (st
 		}
 		defer fc.Close()
 		saveTask("running", "relay", -1, existingBM, nil)
-		bm, err := transfer.DownloadViaFrameConn(fc, makeDLOpts(chunkSize))
+		bm, err := transfer.DownloadViaFrameConn(fc, makeDLOpts(chunkSize, false, 0, false))
 		if err != nil {
 			if handled, cerr := checkPausedOrCancelled(bm); handled {
 				return "", "relay", cerr
@@ -2908,7 +2915,7 @@ func (e *Engine) DownloadLink(ctx context.Context, opts DownloadLinkOptions) (st
 			continue
 		}
 		saveTask("running", "relay", -1, existingBM, nil)
-		bm, err := transfer.DownloadViaFrameConn(fc, makeDLOpts(chunkSize))
+		bm, err := transfer.DownloadViaFrameConn(fc, makeDLOpts(chunkSize, false, 0, false))
 		_ = fc.Close()
 		if err == nil {
 			saveTask("completed", "relay", entry.Size, bm, nil)

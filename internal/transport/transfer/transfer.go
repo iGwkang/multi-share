@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/iGwkang/multi-share/internal/crypto"
 	"github.com/iGwkang/multi-share/internal/transport/webrtc"
@@ -74,6 +75,7 @@ func ServeFrameConnWithFirst(fc webrtc.FrameConn, first *protocol.Frame, provide
 				Kind:         provider.Kind,
 				E2EEEnabled:  provider.E2EEEnabled,
 				ManifestJSON: provider.ManifestJSON,
+				MaxChunkSize: protocol.MaxChunkSize,
 			}
 			if len(streamPrefix) > 0 {
 				resp.StreamPrefix = base64.RawURLEncoding.EncodeToString(streamPrefix)
@@ -150,35 +152,51 @@ func sendFileRanges(fc webrtc.FrameConn, streamID uint32, p *ShareProvider, req 
 	}
 	totalSize := st.Size()
 	chunkSize := int64(req.ChunkSize)
-	if chunkSize <= 0 || chunkSize > protocol.LANChunkSize {
+	if chunkSize <= 0 || chunkSize > protocol.MaxChunkSize {
 		chunkSize = protocol.WebRTCChunkSize
 	}
 
 	var sentBytes int64
-	buf := make([]byte, chunkSize)
 	totalChunks := uint32(1)
 	if totalSize > 0 {
 		totalChunks = uint32((totalSize + chunkSize - 1) / chunkSize)
 	}
 
+	// 单次完整连续请求时边读边计算 SHA-256，避免结束后再全盘重读一遍
+	streamHash := totalSize >= 0 && len(req.Ranges) == 1 &&
+		req.Ranges[0].StartChunk == 0 && req.Ranges[0].EndChunk >= totalChunks-1
+	var h io.Writer
+	hasher := sha256.New()
+	if streamHash {
+		h = hasher
+	}
+
+	curOff := int64(-1)
 	for _, rg := range req.Ranges {
 		for ci := rg.StartChunk; ci <= rg.EndChunk && ci < totalChunks; ci++ {
 			off := int64(ci) * chunkSize
 			var payload []byte
 			if totalSize > 0 {
-				if _, err := f.Seek(off, io.SeekStart); err != nil {
-					return sentBytes, err
+				if curOff != off {
+					if _, err := f.Seek(off, io.SeekStart); err != nil {
+						return sentBytes, err
+					}
+					curOff = off
 				}
 				toRead := chunkSize
 				if off+toRead > totalSize {
 					toRead = totalSize - off
 				}
-				n, err := io.ReadFull(f, buf[:toRead])
+				payload = make([]byte, toRead)
+				n, err := io.ReadFull(f, payload)
 				if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 					return sentBytes, err
 				}
-				payload = make([]byte, n)
-				copy(payload, buf[:n])
+				payload = payload[:n]
+				curOff += int64(n)
+				if h != nil {
+					_, _ = h.Write(payload)
+				}
 			}
 			isFinal := ci == totalChunks-1
 			if p.E2EEEnabled {
@@ -204,10 +222,12 @@ func sendFileRanges(fc webrtc.FrameConn, streamID uint32, p *ShareProvider, req 
 	}
 
 	hashHex := ""
-	if _, err := f.Seek(0, io.SeekStart); err == nil {
-		h := sha256.New()
-		_, _ = io.Copy(h, f)
-		hashHex = hex.EncodeToString(h.Sum(nil))
+	if streamHash {
+		hashHex = hex.EncodeToString(hasher.Sum(nil))
+	} else if _, err := f.Seek(0, io.SeekStart); err == nil {
+		fh := sha256.New()
+		_, _ = io.Copy(fh, f)
+		hashHex = hex.EncodeToString(fh.Sum(nil))
 	}
 	done, _ := protocol.NewJSONFrame(protocol.FrameTransferDone, streamID, protocol.TransferDonePayload{
 		FileIndex:  req.FileIndex,
@@ -233,7 +253,7 @@ func sendZipStream(fc webrtc.FrameConn, streamID uint32, p *ShareProvider, strea
 			}
 			w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
 			if err == nil {
-				_, _ = io.CopyBuffer(w, f, make([]byte, 64*1024))
+				_, _ = io.CopyBuffer(w, f, make([]byte, 256*1024))
 			}
 			_ = f.Close()
 		}
@@ -332,21 +352,68 @@ func MissingRanges(bm []byte, totalChunks uint32) []protocol.ChunkRange {
 	return ranges
 }
 
+const coalesceWriteBufferSize = 4 * 1024 * 1024
+
+// NegotiateChunkSize 根据对端声明的 max_chunk_size 与传输层限制计算向后兼容的分片大小。
+func NegotiateChunkSize(preferred, peerMaxChunk, maxMessageSize uint32, isWebRTC bool) uint32 {
+	peerCap := peerMaxChunk
+	if peerCap == 0 {
+		peerCap = protocol.LANChunkSize
+	}
+	if peerCap > protocol.MaxChunkSize {
+		peerCap = protocol.MaxChunkSize
+	}
+	if !isWebRTC {
+		target := preferred
+		if target == 0 || target > peerCap {
+			target = peerCap
+		}
+		if target < protocol.WebRTCChunkSize {
+			target = protocol.WebRTCChunkSize
+		}
+		return target
+	}
+	msgLimit := maxMessageSize
+	if msgLimit == 0 {
+		msgLimit = protocol.LANChunkSize
+	}
+	if msgLimit < protocol.WebRTCChunkSize+protocol.FrameChunkOverhead {
+		return 48 * 1024
+	}
+	safeLimit := ((msgLimit - protocol.FrameChunkOverhead) / (16 * 1024)) * (16 * 1024)
+	limit := peerCap
+	if safeLimit < limit {
+		limit = safeLimit
+	}
+	if preferred > 0 && preferred < limit {
+		limit = preferred
+	}
+	if limit < protocol.WebRTCChunkSize {
+		return protocol.WebRTCChunkSize
+	}
+	return limit
+}
+
 // DownloadOptions 定义接收端下载与断点续传参数。
 type DownloadOptions struct {
-	Ctx          context.Context
-	ShareID      string
-	TransferID   string
-	FileIndex    uint32
-	TotalSize    int64
-	ExpectedSHA  string
-	ChunkSize    uint32
-	SavePath     string
-	E2EEEnabled  bool
-	ContentKey   []byte
-	ExistingBM   []byte
-	OnProgress   func(transferred int64, bm []byte)
-	ZipMode      bool
+	Ctx                context.Context
+	ShareID            string
+	TransferID         string
+	FileIndex          uint32
+	TotalSize          int64
+	ExpectedSHA        string
+	ChunkSize          uint32
+	AutoChunkSize      bool   // 为新传输按 META_RESP 与传输上限自动协商分片大小（断点续传时忽略）
+	PreferredChunkSize uint32 // AutoChunkSize 开启时的期望上限
+	MaxMessageSize     uint32 // WebRTC SCTP 协商的单消息上限
+	IsWebRTC           bool
+	OnChunkSize        func(chunkSize uint32)
+	SavePath           string
+	E2EEEnabled        bool
+	ContentKey         []byte
+	ExistingBM         []byte
+	OnProgress         func(transferred int64, bm []byte)
+	ZipMode            bool
 }
 
 // CompletedBytes 根据已完成分片位图计算已落盘字节数（用于断点续传进度展示）。
@@ -435,6 +502,13 @@ func DownloadViaFrameConn(fc webrtc.FrameConn, opts DownloadOptions) ([]byte, er
 			return nil, err
 		}
 	} else {
+		if opts.AutoChunkSize && len(opts.ExistingBM) == 0 {
+			negotiated := NegotiateChunkSize(opts.PreferredChunkSize, metaResp.MaxChunkSize, opts.MaxMessageSize, opts.IsWebRTC)
+			opts.ChunkSize = negotiated
+			if opts.OnChunkSize != nil {
+				opts.OnChunkSize(negotiated)
+			}
+		}
 		totalChunks := uint32(1)
 		if opts.TotalSize > 0 {
 			totalChunks = uint32((opts.TotalSize + int64(opts.ChunkSize) - 1) / int64(opts.ChunkSize))
@@ -473,9 +547,34 @@ func DownloadViaFrameConn(fc webrtc.FrameConn, opts DownloadOptions) ([]byte, er
 	if !opts.ZipMode && len(bm) > 0 {
 		transferred = CompletedBytes(bm, opts.TotalSize, opts.ChunkSize)
 	}
+
+	// 聚合连续顺序分片后再批量 WriteAt，且仅在真正落盘成功后更新位图以保证断点续传安全
+	var writeBuf []byte
+	var writeStartOff int64
+	var pendingChunks []uint32
+	lastFlush := time.Now()
+	flush := func() error {
+		if len(writeBuf) == 0 {
+			return nil
+		}
+		if _, err := f.WriteAt(writeBuf, writeStartOff); err != nil {
+			return err
+		}
+		if !opts.ZipMode && bm != nil {
+			for _, ci := range pendingChunks {
+				SetBit(bm, ci)
+			}
+		}
+		writeBuf = writeBuf[:0]
+		pendingChunks = pendingChunks[:0]
+		lastFlush = time.Now()
+		return nil
+	}
+
 	for {
 		fr, err := fc.RecvFrame()
 		if err != nil {
+			_ = flush()
 			if opts.Ctx != nil && opts.Ctx.Err() != nil {
 				return bm, opts.Ctx.Err()
 			}
@@ -497,21 +596,37 @@ func DownloadViaFrameConn(fc webrtc.FrameConn, opts DownloadOptions) ([]byte, er
 						data, derr = crypto.DecryptChunk(opts.ContentKey, streamPrefix, opts.ShareID, fr.FileIndex, fr.ChunkIndex, true, fr.Payload)
 					}
 					if derr != nil {
+						_ = flush()
 						return bm, derr
 					}
 				}
 			}
-			if _, err := f.WriteAt(data, int64(fr.Offset)); err != nil {
-				return bm, err
+			frOff := int64(fr.Offset)
+			if len(writeBuf) > 0 && writeStartOff+int64(len(writeBuf)) != frOff {
+				if err := flush(); err != nil {
+					return bm, err
+				}
+			}
+			if len(writeBuf) == 0 {
+				writeStartOff = frOff
+			}
+			writeBuf = append(writeBuf, data...)
+			if !opts.ZipMode && bm != nil {
+				pendingChunks = append(pendingChunks, fr.ChunkIndex)
 			}
 			transferred += int64(len(data))
-			if !opts.ZipMode && bm != nil {
-				SetBit(bm, fr.ChunkIndex)
+			if len(writeBuf) >= coalesceWriteBufferSize || time.Since(lastFlush) >= 200*time.Millisecond {
+				if err := flush(); err != nil {
+					return bm, err
+				}
 			}
 			if opts.OnProgress != nil {
 				opts.OnProgress(transferred, bm)
 			}
 		case protocol.FrameTransferDone:
+			if err := flush(); err != nil {
+				return bm, err
+			}
 			var done protocol.TransferDonePayload
 			_ = json.Unmarshal(fr.Payload, &done)
 			_ = f.Close()
@@ -532,6 +647,7 @@ func DownloadViaFrameConn(fc webrtc.FrameConn, opts DownloadOptions) ([]byte, er
 			}
 			return bm, nil
 		case protocol.FrameTransferErr:
+			_ = flush()
 			var pe protocol.ProtocolError
 			_ = json.Unmarshal(fr.Payload, &pe)
 			return bm, &pe

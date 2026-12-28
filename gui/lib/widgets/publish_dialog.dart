@@ -31,6 +31,7 @@ class PublishDialog extends StatefulWidget {
 class _PublishDialogState extends State<PublishDialog> {
   String _kind = 'file';
   List<String> _paths = [];
+  bool _pathsAreFolder = false;
   final _textCtrl = TextEditingController();
   final _titleCtrl = TextEditingController();
   final _passcodeCtrl = TextEditingController();
@@ -59,6 +60,7 @@ class _PublishDialogState extends State<PublishDialog> {
       _textCtrl.text = widget.initialText!;
     } else if (widget.initialPaths != null && widget.initialPaths!.isNotEmpty) {
       _paths = List.of(widget.initialPaths!);
+      _pathsAreFolder = false;
       _kind = _paths.length > 1 ? 'multi_file' : 'file';
     }
   }
@@ -103,6 +105,7 @@ class _PublishDialogState extends State<PublishDialog> {
     if (paths.isEmpty) return;
     setState(() {
       _paths = paths;
+      _pathsAreFolder = false;
       _kind = paths.length > 1 ? 'multi_file' : 'file';
     });
   }
@@ -113,6 +116,7 @@ class _PublishDialogState extends State<PublishDialog> {
     if (dir == null || dir.isEmpty) return;
     setState(() {
       _paths = [dir];
+      _pathsAreFolder = true;
       _kind = 'folder';
     });
   }
@@ -248,7 +252,18 @@ class _PublishDialogState extends State<PublishDialog> {
                   ],
                   selected: {_kind == 'multi_file' ? 'file' : _kind},
                   onSelectionChanged: (s) {
-                    setState(() => _kind = s.first);
+                    final next = s.first;
+                    setState(() {
+                      if (next == 'folder') {
+                        if (!_pathsAreFolder) _paths = [];
+                        _kind = 'folder';
+                      } else if (next == 'file') {
+                        if (_pathsAreFolder) _paths = [];
+                        _kind = _paths.length > 1 ? 'multi_file' : 'file';
+                      } else {
+                        _kind = next;
+                      }
+                    });
                   },
                 ),
               ),
@@ -284,16 +299,18 @@ class _PublishDialogState extends State<PublishDialog> {
                         spacing: 8,
                         runSpacing: 8,
                         children: [
-                          FilledButton.tonalIcon(
-                            onPressed: _pickFiles,
-                            icon: const Icon(Icons.attach_file_rounded, size: 17),
-                            label: const Text('选择文件'),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed: _pickFolder,
-                            icon: const Icon(Icons.folder_open_rounded, size: 17),
-                            label: const Text('选择文件夹'),
-                          ),
+                          if (_kind == 'folder')
+                            FilledButton.tonalIcon(
+                              onPressed: _pickFolder,
+                              icon: const Icon(Icons.folder_open_rounded, size: 17),
+                              label: const Text('选择文件夹'),
+                            )
+                          else
+                            FilledButton.tonalIcon(
+                              onPressed: _pickFiles,
+                              icon: const Icon(Icons.attach_file_rounded, size: 17),
+                              label: const Text('选择文件'),
+                            ),
                           if (_paths.isNotEmpty)
                             TextButton(
                               onPressed: () => setState(() => _paths = []),
@@ -304,7 +321,9 @@ class _PublishDialogState extends State<PublishDialog> {
                       const SizedBox(height: 10),
                       if (_paths.isEmpty)
                         Text(
-                          '尚未选择路径（桌面端按原路径直接引用，不重复拷贝磁盘空间）',
+                          _kind == 'folder'
+                              ? '尚未选择文件夹（桌面端按原路径直接引用，不重复拷贝磁盘空间）'
+                              : '尚未选择文件（桌面端按原路径直接引用，不重复拷贝磁盘空间）',
                           style: textTheme.bodySmall?.copyWith(color: c.textMuted),
                         )
                       else

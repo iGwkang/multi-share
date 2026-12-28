@@ -140,6 +140,12 @@ jobs:
           flutter pub get
           flutter build apk --release
           flutter build appbundle --release
+      - name: 整理 Android 发布产物到扁平目录
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          cp gui/build/app/outputs/flutter-apk/app-release.apk artifacts/multi-share-android.apk
+          cp gui/build/app/outputs/bundle/release/app-release.aab artifacts/multi-share-android.aab
       - name: 清理临时签名密钥库
         if: always()
         shell: bash
@@ -147,9 +153,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: android-release
-          path: |
-            gui/build/app/outputs/flutter-apk/app-release.apk
-            gui/build/app/outputs/bundle/release/app-release.aab
+          path: artifacts/*
 
   build-desktop-gui:
     name: 构建桌面端 Flutter GUI
@@ -295,8 +299,13 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: 生成 SHA256SUMS.txt
-        run: cd release-assets && sha256sum * > SHA256SUMS.txt
+      - name: 清理非发布辅助产物并生成 SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          find release-assets -type f -name '*.dockerbuild' -delete
+          find release-assets -type d -empty -delete
+          cd release-assets && sha256sum * > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}

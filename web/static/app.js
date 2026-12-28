@@ -15,6 +15,11 @@
   const decodeFrame = MF.decodeFrame;
   const BLOB_WARN_LIMIT = 512 * 1024 * 1024;
   const P2P_TIMEOUT_MS = 12000;
+  const DEFAULT_CHUNK_SIZE = 65536;
+  const LEGACY_MAX_CHUNK_SIZE = 262144;
+  const MAX_CHUNK_SIZE = 1024 * 1024;
+  const CHUNK_OVERHEAD = 1024;
+  const WRITE_BUFFER_BYTES = 4 * 1024 * 1024;
 
   let accessTicket = '';
   let contentKeyBytes = null;
@@ -553,7 +558,20 @@
     });
   }
 
-  async function receiveViaFrames(sendBytes, setOnMessage, closeFn, meta, manifest, fileIdx, zipMode, statusEl, linkLabel) {
+  function negotiateChunkSize(resp, opts) {
+    const peerCap = (resp && resp.max_chunk_size > 0) ? resp.max_chunk_size : LEGACY_MAX_CHUNK_SIZE;
+    if (opts && opts.isRelay) {
+      return Math.max(DEFAULT_CHUNK_SIZE, Math.min(peerCap, LEGACY_MAX_CHUNK_SIZE));
+    }
+    const msgLimit = (opts && opts.maxMessageSize > 0) ? opts.maxMessageSize : LEGACY_MAX_CHUNK_SIZE;
+    if (msgLimit > 0 && msgLimit < DEFAULT_CHUNK_SIZE + CHUNK_OVERHEAD) {
+      return 48 * 1024;
+    }
+    const safeLimit = Math.floor((msgLimit - CHUNK_OVERHEAD) / 16384) * 16384;
+    return Math.max(DEFAULT_CHUNK_SIZE, Math.min(peerCap, safeLimit, MAX_CHUNK_SIZE));
+  }
+
+  async function receiveViaFrames(sendBytes, setOnMessage, closeFn, meta, manifest, fileIdx, zipMode, statusEl, linkLabel, transportOpts) {
     const entry = (manifest.entries || []).find((e) => e.index === fileIdx) || { path: meta.title || 'download.bin', size: meta.total_size };
     const filename = zipMode ? ((manifest.title || meta.title || 'archive') + '.zip') : entry.path.split(/[\\/]/).pop();
 
@@ -572,12 +590,62 @@
     const barEl = document.getElementById('dl-bar');
     let received = 0;
     let streamPrefix = null;
+    let chunkSize = DEFAULT_CHUNK_SIZE;
+    let totalChunks = entry.size > 0 ? Math.ceil(entry.size / chunkSize) : 1;
+    let writeParts = [];
+    let writeBuffered = 0;
+    let lastUiTime = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    let lastSpeedTime = lastUiTime;
+    let lastSpeedBytes = 0;
+    let speedText = '';
+    const nowMs = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+
+    async function flushWrites() {
+      if (writeBuffered === 0) return;
+      const parts = writeParts;
+      const total = writeBuffered;
+      writeParts = [];
+      writeBuffered = 0;
+      if (parts.length === 1) {
+        await sink.write(parts[0]);
+        return;
+      }
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {
+        merged.set(p, off);
+        off += p.length;
+      }
+      await sink.write(merged);
+    }
+
+    function updateProgress(force) {
+      const now = nowMs();
+      const speedDt = now - lastSpeedTime;
+      if (speedDt >= 300) {
+        const bps = ((received - lastSpeedBytes) * 1000) / speedDt;
+        speedText = formatBytes(Math.max(0, bps)) + '/s';
+        lastSpeedTime = now;
+        lastSpeedBytes = received;
+      }
+      if (!force && now - lastUiTime < 150) return;
+      lastUiTime = now;
+      if (entry.size > 0) {
+        const pct = Math.min(100, Math.round((received / entry.size) * 100));
+        pctEl.textContent = `${pct}% (${formatBytes(received)}${speedText ? ' · ' + speedText : ''})`;
+        barEl.style.width = pct + '%';
+      } else {
+        pctEl.textContent = `${formatBytes(received)}${speedText ? ' · ' + speedText : ''}`;
+      }
+    }
 
     await new Promise((resolve, reject) => {
       let settled = false;
       const failOnce = async (err) => {
         if (settled) return;
         settled = true;
+        writeParts = [];
+        writeBuffered = 0;
         await sink.abort(err.message || String(err));
         closeFn();
         reject(err);
@@ -597,16 +665,16 @@
             if (zipMode) {
               sendBytes(encodeFrame(MSG_ZIP_STREAM_REQ, 1, 0, 0, 0, new TextEncoder().encode(JSON.stringify({ share_id: meta.share_id }))));
             } else {
-              const totalChunks = entry.size > 0 ? Math.ceil(entry.size / 65536) : 1;
+              chunkSize = negotiateChunkSize(resp, transportOpts);
+              totalChunks = entry.size > 0 ? Math.ceil(entry.size / chunkSize) : 1;
               sendBytes(encodeFrame(MSG_CHUNK_REQ, 1, fileIdx, 0, 0, new TextEncoder().encode(JSON.stringify({
-                share_id: meta.share_id, file_index: fileIdx, chunk_size: 65536,
+                share_id: meta.share_id, file_index: fileIdx, chunk_size: chunkSize,
                 ranges: [{ start_chunk: 0, end_chunk: totalChunks - 1 }],
               }))));
             }
           } else if (f.msgType === MSG_CHUNK_DATA) {
             let data = f.payload;
             if (meta.e2ee_enabled) {
-              const totalChunks = entry.size > 0 ? Math.ceil(entry.size / 65536) : 1;
               const isFinal = zipMode ? false : (f.chunkIndex === totalChunks - 1);
               try {
                 data = await MC.decryptChunk(contentKeyBytes, streamPrefix, meta.share_id, f.fileIndex, f.chunkIndex, isFinal, data);
@@ -618,16 +686,18 @@
                 }
               }
             }
-            await sink.write(data);
-            received += data.length;
-            if (entry.size > 0) {
-              const pct = Math.min(100, Math.round((received / entry.size) * 100));
-              pctEl.textContent = pct + '% (' + formatBytes(received) + ')';
-              barEl.style.width = pct + '%';
+            writeParts.push(data);
+            writeBuffered += data.length;
+            if (writeBuffered >= WRITE_BUFFER_BYTES) {
+              await flushWrites();
             }
+            received += data.length;
+            updateProgress(false);
           } else if (f.msgType === MSG_TRANSFER_DONE) {
+            await flushWrites();
             await sink.close();
-            pctEl.textContent = '100% 完成';
+            updateProgress(true);
+            pctEl.textContent = '100% 完成' + (entry.size > 0 ? ` (${formatBytes(received)})` : '');
             barEl.style.width = '100%';
             settled = true;
             closeFn();
@@ -656,11 +726,13 @@
         try { rtc.pc.close(); } catch (_) {}
         try { rtc.ws.close(); } catch (_) {}
       };
+      const maxMsg = (rtc.pc.sctp && rtc.pc.sctp.maxMessageSize) ? rtc.pc.sctp.maxMessageSize : 0;
       await receiveViaFrames(
         (b) => rtc.dc.send(b),
         (fn) => { rtc.dc.onmessage = (ev) => fn(ev.data); },
         closeRTC,
         meta, manifest, fileIdx || 0, zipMode, statusEl, 'WebRTC P2P 直连',
+        { maxMessageSize: maxMsg },
       );
       return;
     } catch (err) {
@@ -722,6 +794,7 @@
         },
         closeWS,
         meta, manifest, fileIdx || 0, zipMode, statusEl, '服务端 E2EE 中转',
+        { isRelay: true },
       );
     } catch (err) {
       closeWS();

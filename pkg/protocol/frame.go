@@ -16,8 +16,11 @@ const (
 	FrameHeaderLen        = 28
 	MaxFrameSize   uint32 = 2 * 1024 * 1024 // 最大 2 MiB 载荷
 
-	WebRTCChunkSize = 64 * 1024  // WebRTC DataChannel 默认 64 KiB
-	LANChunkSize    = 256 * 1024 // LAN 直连默认 256 KiB
+	WebRTCChunkSize    = 64 * 1024   // WebRTC DataChannel 兼容默认分片 64 KiB
+	WebRTCMaxChunkSize = 240 * 1024  // WebRTC 单帧协商安全上限 240 KiB（预留帧头与 E2EE 开销，兼容 256 KiB maxMessageSize）
+	LANChunkSize       = 256 * 1024  // LAN TCP/TLS 直连兼容默认分片 256 KiB
+	MaxChunkSize       = 1024 * 1024 // 新版本对端支持的最大单分片 1 MiB
+	FrameChunkOverhead = 1024        // SCTP 单消息预留开销（28B 帧头 + 29B EnvelopeV1 + 余量）
 )
 
 // 帧类型枚举
@@ -160,6 +163,7 @@ type MetaRespPayload struct {
 	E2EEEnabled  bool   `json:"e2ee_enabled"`
 	StreamPrefix string `json:"stream_prefix,omitempty"`
 	ManifestJSON string `json:"manifest_json"`
+	MaxChunkSize uint32 `json:"max_chunk_size,omitempty"`
 }
 
 type ChunkRange struct {

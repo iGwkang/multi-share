@@ -28,6 +28,9 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // 标记是否已投递异步延迟关闭消息，避免重复入队。
+  bool deferred_close_posted_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
